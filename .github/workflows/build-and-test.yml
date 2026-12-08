@@ -18,14 +18,15 @@ jobs:
 
     - name: Select Xcode Version
       run: |
-        if [ -d "/Applications/Xcode_16.4.app" ]; then
-          sudo xcode-select -s /Applications/Xcode_16.4.app
-        elif [ -d "/Applications/Xcode_16.2.app" ]; then
+        ls -d /Applications/Xcode*.app || true
+        if [ -d "/Applications/Xcode_16.2.app" ]; then
           sudo xcode-select -s /Applications/Xcode_16.2.app
         elif [ -d "/Applications/Xcode_16.1.app" ]; then
           sudo xcode-select -s /Applications/Xcode_16.1.app
         elif [ -d "/Applications/Xcode_16.0.app" ]; then
           sudo xcode-select -s /Applications/Xcode_16.0.app
+        elif [ -d "/Applications/Xcode_16.4.app" ]; then
+          sudo xcode-select -s /Applications/Xcode_16.4.app
         fi
         xcodebuild -version
 
@@ -71,6 +72,13 @@ jobs:
         xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 || true
         xcrun simctl install "$UDID" derived_data_sim/Build/Products/Release-iphonesimulator/Yomi.app
         mkdir -p smoke
+        # Work around Apple's Xcode 16.4 / iOS 18.4+ Simulator runtime bug where libswiftWebKit.dylib
+        # resides under Cryptexes/OS/usr/lib/swift for apps targeting iOS < 18.4.
+        CRYPTEX_SWIFT=$(find /Library/Developer/CoreSimulator/Volumes -path '*/Contents/Resources/RuntimeRoot/System/Cryptexes/OS/usr/lib/swift' -type d 2>/dev/null | head -n 1 || true)
+        if [ -n "$CRYPTEX_SWIFT" ]; then
+          export SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH="${CRYPTEX_SWIFT}:/System/Cryptexes/OS/usr/lib/swift"
+          echo "Setting SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH=$SIMCTL_CHILD_DYLD_FALLBACK_LIBRARY_PATH"
+        fi
         LAUNCH_RC=0
         xcrun simctl launch "$UDID" com.yomiapp.reader > smoke/launch.txt 2>&1 || LAUNCH_RC=$?
         cat smoke/launch.txt
