@@ -10,7 +10,7 @@ on:
 jobs:
   build-and-test:
     name: Build & Package Yomi
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
     - name: Checkout Codebase
@@ -18,7 +18,9 @@ jobs:
 
     - name: Select Xcode Version
       run: |
-        if [ -d "/Applications/Xcode_16.2.app" ]; then
+        if [ -d "/Applications/Xcode_16.4.app" ]; then
+          sudo xcode-select -s /Applications/Xcode_16.4.app
+        elif [ -d "/Applications/Xcode_16.2.app" ]; then
           sudo xcode-select -s /Applications/Xcode_16.2.app
         elif [ -d "/Applications/Xcode_16.1.app" ]; then
           sudo xcode-select -s /Applications/Xcode_16.1.app
