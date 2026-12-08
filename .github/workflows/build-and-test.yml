@@ -69,6 +69,7 @@ jobs:
         xcrun simctl boot "$UDID" || true
         xcrun simctl bootstatus "$UDID" -b
         xcrun simctl status_bar "$UDID" override --time "9:41" --batteryState charged --batteryLevel 100 || true
+        codesign --force --deep --sign - derived_data_sim/Build/Products/Release-iphonesimulator/Yomi.app
         xcrun simctl install "$UDID" derived_data_sim/Build/Products/Release-iphonesimulator/Yomi.app
         xcrun simctl launch "$UDID" com.yomiapp.reader
         sleep 8
@@ -77,8 +78,13 @@ jobs:
         xcrun simctl spawn "$UDID" launchctl list > smoke/launchctl.txt || true
         if ! grep -q com.yomiapp.reader smoke/launchctl.txt; then
           echo "Yomi is not running after launch."
-          xcrun simctl spawn "$UDID" log show --style compact --last 2m --predicate 'process == "Yomi"' > smoke/yomi.log || true
+          xcrun simctl spawn "$UDID" log show --style compact --last 2m --predicate 'process == "Yomi" OR eventMessage CONTAINS[c] "yomiapp"' > smoke/yomi.log || true
           cat smoke/yomi.log
+          ls -lt ~/Library/Logs/DiagnosticReports/Yomi* 2>/dev/null | head -n 3 || true
+          for report in $(ls -t ~/Library/Logs/DiagnosticReports/Yomi* 2>/dev/null | head -n 1); do
+            cp "$report" smoke/crash.ips || true
+            head -n 120 "$report" || true
+          done
           exit 1
         fi
         xcrun simctl spawn "$UDID" log show --style compact --last 2m --predicate 'process == "Yomi"' > smoke/yomi.log || true

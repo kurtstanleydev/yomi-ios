@@ -294,7 +294,7 @@ private actor ImageInFlightStore {
             await withCheckedContinuation { continuation in
                 guard box.attach(continuation) else { return }
                 Task {
-                    await self.register(key: key, id: waiterId, box: box, factory: factory)
+                    self.register(key: key, id: waiterId, box: box, factory: factory)
                 }
             }
         } onCancel: {
@@ -320,7 +320,7 @@ private actor ImageInFlightStore {
 
         let task = Task(priority: .userInitiated) {
             let image = await factory()
-            await self.complete(key: key, image: image)
+            self.complete(key: key, image: image)
         }
         entries[key] = Entry(task: task, waiters: [id: box])
     }
