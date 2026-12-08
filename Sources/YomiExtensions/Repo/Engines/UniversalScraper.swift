@@ -19,14 +19,16 @@ enum UniversalScraper {
             },
 
             getPopularManga: async function(page) {
-                const p = page || 1;
+                const p = Math.max(1, page || 1);
                 if (p <= 1) {
                     try {
                         const resp = await fetch(`${BASE_URL}/`);
-                        const html = await resp.text();
-                        const parsed = this.parseMangaList(html);
-                        if (parsed.mangas && parsed.mangas.length >= 4) {
-                            return parsed;
+                        if (resp.ok) {
+                            const html = await resp.text();
+                            const parsed = this.parseMangaList(html);
+                            if (parsed.mangas && parsed.mangas.length >= 4) {
+                                return parsed;
+                            }
                         }
                     } catch(e) {}
                 }
@@ -43,6 +45,7 @@ enum UniversalScraper {
                 for (const ep of candidates) {
                     try {
                         const resp = await fetch(ep);
+                        if (!resp.ok) continue;
                         const html = await resp.text();
                         const parsed = this.parseMangaList(html);
                         if (parsed.mangas && parsed.mangas.length > 0) {
@@ -59,7 +62,11 @@ enum UniversalScraper {
             },
 
             searchManga: async function(query, filters, page) {
-                const p = page || 1;
+                if (typeof filters === "number") {
+                    page = filters;
+                    filters = [];
+                }
+                const p = Math.max(1, page || 1);
                 const q = encodeURIComponent((query || "").trim());
                 if (!q) return this.getPopularManga(p);
 
@@ -73,6 +80,7 @@ enum UniversalScraper {
                 for (const ep of endpoints) {
                     try {
                         const resp = await fetch(ep);
+                        if (!resp.ok) continue;
                         const html = await resp.text();
                         const parsed = this.parseMangaList(html);
                         if (parsed.mangas && parsed.mangas.length > 0) {
@@ -128,7 +136,7 @@ enum UniversalScraper {
             },
 
             getMangaDetails: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
 
@@ -143,13 +151,13 @@ enum UniversalScraper {
                 return {
                     title: title.trim(),
                     description: desc.trim(),
-                    thumbnailUrl: thumb,
+                    thumbnailUrl: thumb || "",
                     status: 1
                 };
             },
 
             getChapterList: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
 
@@ -160,19 +168,20 @@ enum UniversalScraper {
                 for (let idx = 0; idx < links.length; idx++) {
                     const el = links[idx];
                     let chUrl = __yomi_attr(el, "", "href");
-                    if (!chUrl || seen.has(chUrl)) continue;
+                    if (!chUrl) continue;
                     if (!chUrl.startsWith("http")) {
                         chUrl = `${BASE_URL}${chUrl.startsWith('/') ? '' : '/'}${chUrl}`;
                     }
+                    if (seen.has(chUrl)) continue;
                     seen.add(chUrl);
 
-                    const name = __yomi_text(el, "") || `Chapter ${links.length - idx}`;
+                    const name = (__yomi_text(el, "") || `Chapter ${links.length - idx}`).trim();
                     const numMatch = chUrl.match(/\\/c(\\d+(?:\\.\\d+)?)/) || name.match(/(?:chapter|ch\\.?)\\s*(\\d+(?:\\.\\d+)?)/i);
                     const chNum = numMatch ? parseFloat(numMatch[1]) : (links.length - idx);
 
                     chapters.push({
                         url: chUrl,
-                        name: name.trim(),
+                        name: name,
                         chapterNumber: isNaN(chNum) ? (links.length - idx) : chNum,
                         dateUpload: Date.now()
                     });
@@ -181,7 +190,7 @@ enum UniversalScraper {
             },
 
             getPageList: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
 
@@ -191,11 +200,11 @@ enum UniversalScraper {
 
                 for (const img of images) {
                     const pageUrl = __yomi_attr(img, "img", "data-src") ||
-                                   __yomi_attr(img, "img", "data-lazy-src") ||
-                                   __yomi_attr(img, "img", "data-original") ||
-                                   __yomi_attr(img, "img", "src") ||
-                                   __yomi_attr(img, "", "data-src") ||
-                                   __yomi_attr(img, "", "src");
+                                    __yomi_attr(img, "img", "data-lazy-src") ||
+                                    __yomi_attr(img, "img", "data-original") ||
+                                    __yomi_attr(img, "img", "src") ||
+                                    __yomi_attr(img, "", "data-src") ||
+                                    __yomi_attr(img, "", "src");
                     if (pageUrl && pageUrl.length > 1 && pageUrl !== "#" && pageUrl.startsWith("http") && !urls.includes(pageUrl)) {
                         if (!pageUrl.includes("logo") && !pageUrl.includes("banner") && !pageUrl.endsWith(".gif") && !pageUrl.endsWith(".svg")) {
                             urls.push(pageUrl);
@@ -216,12 +225,12 @@ enum UniversalScraper {
 
                 // JS array fallback (e.g. thzq, ytaw, ts_reader, pages)
                 if (urls.length === 0) {
-                    const scriptArrays = html.match(/(?:thzq|ytaw|ts_reader_control\\.buildWebUI|images|pages)\\s*[:=]\\s*(\\[[^;]+\\])/i);
+                    const normalized = html.replace(/&quot;/g, '"').replace(/\\\\\\//g, '/');
+                    const scriptArrays = normalized.match(/(?:thzq|ytaw|ts_reader_control\\.buildWebUI|images|pages)\\s*[:=]\\s*(\\[[^;]+\\])/i);
                     if (scriptArrays && scriptArrays[1]) {
                         const found = scriptArrays[1].match(/https?:\\/\\/[^\\s"'<>,\\\\]+/g);
                         if (found) {
-                            for (const u of found) {
-                                const clean = u.replace(/\\\\/g, '');
+                            for (const clean of found) {
                                 if (!urls.includes(clean) && !clean.includes("logo") && !clean.endsWith(".gif") && !clean.endsWith(".svg")) {
                                     urls.push(clean);
                                 }

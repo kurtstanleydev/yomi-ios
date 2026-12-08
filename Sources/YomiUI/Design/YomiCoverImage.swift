@@ -1,24 +1,43 @@
 import SwiftUI
+import YomiExtensions
 #if canImport(UIKit)
 import UIKit
 #endif
 
 /// Standardized manga cover renderer with downsampling, custom CDN referer support,
-/// in-memory caching, and minimalist placeholder state.
+/// in-memory caching, cancellation hygiene, and minimalist placeholder state.
 public struct YomiCoverImage: View {
     public let urlString: String?
     public let title: String
     public let cornerRadius: CGFloat
+    public let sourceId: Int64?
+    public let referer: String?
+
+    private static let coverTargetSize = CGSize(width: 240, height: 340)
 
     #if canImport(UIKit)
     @State private var loadedImage: UIImage?
     @State private var isLoading: Bool = false
     #endif
 
-    public init(urlString: String?, title: String, cornerRadius: CGFloat = 6) {
+    public init(
+        urlString: String?,
+        title: String,
+        cornerRadius: CGFloat = 6,
+        sourceId: Int64? = nil,
+        referer: String? = nil
+    ) {
         self.urlString = urlString
         self.title = title
         self.cornerRadius = cornerRadius
+        self.sourceId = sourceId
+        self.referer = referer
+    }
+
+    private var resolvedReferer: String? {
+        if let referer, !referer.isEmpty { return referer }
+        guard let sourceId else { return nil }
+        return ExtensionManager.shared.getSource(id: sourceId)?.manifest.baseUrl
     }
 
     public var body: some View {
@@ -58,20 +77,29 @@ public struct YomiCoverImage: View {
         )
         #if canImport(UIKit)
         .task(id: urlString) {
-            guard let urlString = urlString, !urlString.isEmpty else {
+            guard let urlString, !urlString.isEmpty else {
                 loadedImage = nil
+                isLoading = false
                 return
             }
-            if let cached = YomiImageCache.shared.image(for: "\(urlString)-240x340") {
+
+            let key = YomiImageCache.shared.cacheKey(for: urlString, targetSize: Self.coverTargetSize)
+            if let cached = YomiImageCache.shared.image(for: key) {
                 loadedImage = cached
+                isLoading = false
                 return
             }
+
+            loadedImage = nil
             isLoading = true
             let img = await YomiImageCache.shared.loadImage(
                 from: urlString,
-                targetSize: CGSize(width: 240, height: 340)
+                referer: resolvedReferer,
+                targetSize: Self.coverTargetSize
             )
-            withAnimation(.easeIn(duration: 0.15)) {
+            guard !Task.isCancelled else { return }
+
+            withAnimation(.easeIn(duration: 0.16)) {
                 loadedImage = img
                 isLoading = false
             }

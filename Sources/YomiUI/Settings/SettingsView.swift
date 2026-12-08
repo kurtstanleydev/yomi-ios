@@ -6,7 +6,7 @@ import YomiDownload
 import YomiExtensions
 import YomiDatabase
 
-/// Unified application settings hub with Inset Grouped styling on True OLED Black canvas.
+/// Unified application settings hub on True OLED Black canvas.
 public struct SettingsView: View {
     @State private var biometricManager = BiometricSecurityManager.shared
     @State private var privacyManager = PrivacyManager.shared
@@ -24,6 +24,7 @@ public struct SettingsView: View {
     @State private var isShowingFileImporter: Bool = false
     @State private var isShowingAniListAlert: Bool = false
     @State private var aniListTokenInput: String = ""
+    @State private var isAniListConnected: Bool = AniListClient.shared.isLoggedIn
     @State private var statusToast: String?
     @State private var exportedBackupURL: URL?
     @State private var isShowingClearCacheAlert: Bool = false
@@ -35,6 +36,10 @@ public struct SettingsView: View {
     private let downloadManager = DownloadManager.shared
 
     public init() {}
+
+    private var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+    }
 
     private var viewerBinding: Binding<MangaViewer> {
         Binding(
@@ -57,8 +62,14 @@ public struct SettingsView: View {
 
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 18) {
-                        appearanceSection
-                        readerSection
+                        SettingsAppearanceAndReaderSections(
+                            libraryLayout: $libraryLayout,
+                            viewer: viewerBinding,
+                            tapZone: tapZoneBinding,
+                            isAutocropEnabled: $isAutocropEnabled,
+                            isInvertColorsEnabled: $isInvertColorsEnabled,
+                            readerBrightness: $readerBrightness
+                        )
                         librarySection
                         sourcesSection
                         downloadsSection
@@ -78,9 +89,18 @@ public struct SettingsView: View {
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
-            .onAppear { refreshStorage() }
+            .onAppear {
+                refreshStorage()
+                isAniListConnected = AniListClient.shared.isLoggedIn
+            }
             .onChange(of: downloadOnlyOnWifi) { _, isEnabled in
                 if !isEnabled { downloadManager.processQueuedJobs() }
+            }
+            .task(id: statusToast) {
+                guard statusToast != nil else { return }
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) { statusToast = nil }
             }
             .fileImporter(
                 isPresented: $isShowingFileImporter,
@@ -92,9 +112,11 @@ public struct SettingsView: View {
             .alert("Connect AniList", isPresented: $isShowingAniListAlert) {
                 TextField("Paste AniList access token", text: $aniListTokenInput)
                 Button("Save") {
-                    AniListClient.shared.accessToken = aniListTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let trimmed = aniListTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                    AniListClient.shared.accessToken = trimmed.isEmpty ? nil : trimmed
                     aniListTokenInput = ""
-                    statusToast = "AniList connected."
+                    isAniListConnected = AniListClient.shared.isLoggedIn
+                    showToast(isAniListConnected ? "AniList connected." : "Token was empty.")
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -104,7 +126,7 @@ public struct SettingsView: View {
                 Button("Purge", role: .destructive) {
                     ImageDownsampler.shared.purgeMemory()
                     YomiImageCache.shared.clear()
-                    statusToast = "Image caches purged."
+                    showToast("Image caches purged.")
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -119,7 +141,7 @@ public struct SettingsView: View {
             .alert("Reset Cloudflare Sessions", isPresented: $isShowingResetWebDataAlert) {
                 Button("Reset", role: .destructive) {
                     CloudflareSolver.shared.resetVerification()
-                    statusToast = "Cloudflare sessions cleared."
+                    showToast("Cloudflare sessions cleared.")
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
@@ -130,18 +152,13 @@ public struct SettingsView: View {
                     Text(toast)
                         .font(YomiFont.caption.weight(.semibold))
                         .foregroundStyle(YomiTheme.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(YomiTheme.elevatedSurface)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial)
                         .overlay(Capsule().stroke(YomiTheme.borderStrong, lineWidth: 0.5))
                         .clipShape(Capsule())
                         .padding(.bottom, 20)
                         .transition(.move(edge: .bottom).combined(with: .opacity))
-                        .onAppear {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
-                                withAnimation { statusToast = nil }
-                            }
-                        }
                 }
             }
         }
@@ -149,105 +166,13 @@ public struct SettingsView: View {
 
     // MARK: - Sections
 
-    private var appearanceSection: some View {
-        SettingsGroup("Appearance") {
-            SettingsInfoRow(icon: "moon.fill", tint: YomiTheme.accentStrong, title: "Theme", value: "OLED Black")
-            divider
-            HStack(spacing: 12) {
-                SettingsIcon("paintpalette.fill", tint: YomiTheme.accentStrong)
-                Text("Accent")
-                    .font(YomiFont.body)
-                    .foregroundStyle(YomiTheme.textPrimary)
-                Spacer()
-                Circle().fill(YomiTheme.accent).frame(width: 16, height: 16)
-            }
-            .padding(.vertical, 10)
-            divider
-            Picker(selection: $libraryLayout) {
-                Text("Grid").tag("grid")
-                Text("List").tag("list")
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("square.grid.2x2.fill", tint: YomiTheme.unreadBadge)
-                    Text("Library Layout")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                }
-            }
-            .pickerStyle(.menu)
-            .tint(YomiTheme.accentStrong)
-            .padding(.vertical, 2)
-        }
-    }
-
-    private var readerSection: some View {
-        SettingsGroup("Reader Engine") {
-            Picker(selection: viewerBinding) {
-                ForEach(MangaViewer.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("book.pages.fill", tint: YomiTheme.unreadBadge)
-                    Text("Default Reading Mode")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                }
-            }
-            .pickerStyle(.menu)
-            .tint(YomiTheme.accentStrong)
-            .padding(.vertical, 2)
-            divider
-            Picker(selection: tapZoneBinding) {
-                ForEach(TapZoneLayout.allCases, id: \.self) { layout in
-                    Text(layout.title).tag(layout)
-                }
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("hand.tap.fill", tint: YomiTheme.warning)
-                    Text("Tap Navigation")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                }
-            }
-            .pickerStyle(.menu)
-            .tint(YomiTheme.accentStrong)
-            .padding(.vertical, 2)
-            divider
-            SettingsToggleRow(icon: "crop", tint: YomiTheme.success, title: "Autocrop Page Borders", isOn: $isAutocropEnabled)
-            divider
-            SettingsToggleRow(icon: "circle.righthalf.filled", tint: YomiTheme.accentStrong, title: "Invert Colors (Dark Mode Pages)", isOn: $isInvertColorsEnabled)
-            divider
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 12) {
-                    SettingsIcon("sun.max.fill", tint: YomiTheme.warning)
-                    Text("Reader Brightness")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                    Spacer()
-                    Text("\(Int(readerBrightness * 100))%")
-                        .font(YomiFont.number)
-                        .foregroundStyle(YomiTheme.textSecondary)
-                }
-                Slider(value: $readerBrightness, in: 0.1...1.0)
-                    .tint(YomiTheme.accent)
-                    .padding(.leading, 38)
-            }
-            .padding(.vertical, 6)
-        }
-    }
-
     private var librarySection: some View {
         SettingsGroup("Library") {
-            NavigationLink {
-                CategoryManagerView()
-            } label: {
+            NavigationLink { CategoryManagerView() } label: {
                 SettingsNavigationRow(icon: "folder.fill", tint: YomiTheme.warning, title: "Manage Categories", value: "")
             }
             divider
-            NavigationLink {
-                StatisticsView()
-            } label: {
+            NavigationLink { StatisticsView() } label: {
                 SettingsNavigationRow(icon: "chart.bar.fill", tint: YomiTheme.unreadBadge, title: "Reading Statistics", value: "Local only")
             }
         }
@@ -255,9 +180,7 @@ public struct SettingsView: View {
 
     private var sourcesSection: some View {
         SettingsGroup("Sources & Extensions") {
-            NavigationLink {
-                ExtensionStoreView()
-            } label: {
+            NavigationLink { ExtensionStoreView() } label: {
                 SettingsNavigationRow(
                     icon: "puzzlepiece.extension.fill",
                     tint: YomiTheme.accentStrong,
@@ -266,32 +189,20 @@ public struct SettingsView: View {
                 )
             }
             divider
-            Button {
+            actionRow(icon: "arrow.counterclockwise", tint: YomiTheme.warning, title: "Reset Cloudflare Clearance") {
                 isShowingResetWebDataAlert = true
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("arrow.counterclockwise", tint: YomiTheme.warning)
-                    Text("Reset Cloudflare Clearance")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                    Spacer()
-                }
-                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
         }
     }
 
     private var downloadsSection: some View {
         SettingsGroup("Downloads") {
-            NavigationLink {
-                DownloadsView()
-            } label: {
+            NavigationLink { DownloadsView() } label: {
                 SettingsNavigationRow(
                     icon: "arrow.down.circle.fill",
                     tint: YomiTheme.success,
                     title: "Downloaded Chapters",
-                    value: "\(downloadedCount) (\(ByteCountFormatter.string(fromByteCount: storageUsed, countStyle: .file)))"
+                    value: "\(downloadedCount) (\(YomiFormatters.byteCount(storageUsed)))"
                 )
             }
             divider
@@ -299,19 +210,9 @@ public struct SettingsView: View {
             divider
             SettingsToggleRow(icon: "arrow.down.to.line.compact", tint: YomiTheme.unreadBadge, title: "Auto-Download Next Chapter", isOn: $autoDownloadNextChapters)
             divider
-            Button {
+            actionRow(icon: "memorychip", tint: YomiTheme.danger, title: "Clear Image Cache") {
                 isShowingClearCacheAlert = true
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("memorychip", tint: YomiTheme.danger)
-                    Text("Clear Image Cache")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                    Spacer()
-                }
-                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -341,15 +242,16 @@ public struct SettingsView: View {
                     Text("AniList")
                         .font(YomiFont.body)
                         .foregroundStyle(YomiTheme.textPrimary)
-                    Text(AniListClient.shared.isLoggedIn ? "Connected" : "Disconnected")
+                    Text(isAniListConnected ? "Connected" : "Disconnected")
                         .font(YomiFont.caption)
-                        .foregroundStyle(YomiTheme.textSecondary)
+                        .foregroundStyle(isAniListConnected ? YomiTheme.success : YomiTheme.textSecondary)
                 }
                 Spacer()
-                if AniListClient.shared.isLoggedIn {
+                if isAniListConnected {
                     Button("Disconnect") {
                         AniListClient.shared.accessToken = nil
-                        statusToast = "AniList disconnected."
+                        isAniListConnected = false
+                        showToast("AniList disconnected.")
                     }
                     .font(YomiFont.caption.weight(.semibold))
                     .foregroundStyle(YomiTheme.danger)
@@ -365,36 +267,13 @@ public struct SettingsView: View {
 
     private var backupSection: some View {
         SettingsGroup("Backup & Restore") {
-            Button {
+            actionRow(icon: "arrow.counterclockwise", tint: YomiTheme.accentStrong, title: "Restore Backup (.tachibk)", showsChevron: true) {
                 isShowingFileImporter = true
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("arrow.counterclockwise", tint: YomiTheme.accentStrong)
-                    Text("Restore Backup (.tachibk)")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(YomiTheme.textTertiary)
-                }
-                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
             divider
-            Button {
+            actionRow(icon: "square.and.arrow.up", tint: YomiTheme.warning, title: "Export Library Backup") {
                 exportTachiyomiBackup()
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("square.and.arrow.up", tint: YomiTheme.warning)
-                    Text("Export Library Backup")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                    Spacer()
-                }
-                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
             if let exportedBackupURL {
                 divider
                 ShareLink(item: exportedBackupURL) {
@@ -413,30 +292,44 @@ public struct SettingsView: View {
 
     private var advancedSection: some View {
         SettingsGroup("Advanced") {
-            Button {
+            actionRow(icon: "magnifyingglass.circle.fill", tint: YomiTheme.warning, title: "Rebuild Full-Text Search Index") {
                 isShowingRebuildFTSAlert = true
-            } label: {
-                HStack(spacing: 12) {
-                    SettingsIcon("magnifyingglass.circle.fill", tint: YomiTheme.warning)
-                    Text("Rebuild Full-Text Search Index")
-                        .font(YomiFont.body)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                    Spacer()
-                }
-                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
         }
     }
 
     private var aboutSection: some View {
         SettingsGroup("About") {
-            NavigationLink {
-                AboutView()
-            } label: {
-                SettingsNavigationRow(icon: "info.circle.fill", tint: YomiTheme.textSecondary, title: "About Yomi", value: "1.0.0")
+            NavigationLink { AboutView() } label: {
+                SettingsNavigationRow(icon: "info.circle.fill", tint: YomiTheme.textSecondary, title: "About Yomi", value: appVersion)
             }
         }
+    }
+
+    private func actionRow(
+        icon: String,
+        tint: Color,
+        title: String,
+        showsChevron: Bool = false,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                SettingsIcon(icon, tint: tint)
+                Text(title)
+                    .font(YomiFont.body)
+                    .foregroundStyle(YomiTheme.textPrimary)
+                Spacer()
+                if showsChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(YomiTheme.textTertiary)
+                }
+            }
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var divider: some View {
@@ -444,6 +337,12 @@ public struct SettingsView: View {
     }
 
     // MARK: - Actions
+
+    private func showToast(_ message: String) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            statusToast = message
+        }
+    }
 
     private func refreshStorage() {
         let files = downloadManager.listDownloadedChapterFiles()
@@ -456,15 +355,19 @@ public struct SettingsView: View {
         case .success(let urls):
             guard let fileURL = urls.first else { return }
             Task {
+                let accessed = fileURL.startAccessingSecurityScopedResource()
+                defer {
+                    if accessed { fileURL.stopAccessingSecurityScopedResource() }
+                }
                 do {
                     let counts = try await TachibkManager.shared.restoreBackup(from: fileURL)
-                    statusToast = "Restored \(counts.restoredMangas) titles, \(counts.restoredChapters) chapters."
+                    showToast("Restored \(counts.restoredMangas) titles, \(counts.restoredChapters) chapters.")
                 } catch {
-                    statusToast = "Restore failed: \(error.localizedDescription)"
+                    showToast("Restore failed: \(error.localizedDescription)")
                 }
             }
         case .failure(let error):
-            statusToast = "File error: \(error.localizedDescription)"
+            showToast("File error: \(error.localizedDescription)")
         }
     }
 
@@ -475,9 +378,9 @@ public struct SettingsView: View {
                 let exportURL = tempDir.appendingPathComponent("yomi_\(Int(Date().timeIntervalSince1970)).tachibk")
                 try await TachibkManager.shared.exportBackup(to: exportURL)
                 exportedBackupURL = exportURL
-                statusToast = "Backup ready."
+                showToast("Backup ready.")
             } catch {
-                statusToast = "Backup failed: \(error.localizedDescription)"
+                showToast("Backup failed: \(error.localizedDescription)")
             }
         }
     }
@@ -486,9 +389,9 @@ public struct SettingsView: View {
         Task {
             do {
                 try await MangaRepository().rebuildFTSIndex()
-                statusToast = "Search index rebuilt."
+                showToast("Search index rebuilt.")
             } catch {
-                statusToast = "Rebuild failed: \(error.localizedDescription)"
+                showToast("Rebuild failed: \(error.localizedDescription)")
             }
         }
     }

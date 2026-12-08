@@ -102,7 +102,7 @@ public struct MoreView: View {
                     )
                     YomiStatBadge(
                         icon: "arrow.down.circle.fill",
-                        value: isLoadingStats ? "—" : ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file),
+                        value: isLoadingStats ? "—" : YomiFormatters.byteCount(downloadedBytes),
                         label: "Offline",
                         tint: YomiTheme.warning
                     )

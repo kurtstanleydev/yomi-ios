@@ -26,30 +26,31 @@ enum MadaraScraper {
             },
 
             getPopularManga: async function(page) {
-                const p = page || 1;
-                // 1. Try homepage for page 1
+                const p = Math.max(1, page || 1);
                 if (p <= 1) {
                     try {
                         const resp = await fetch(`${BASE_URL}/`);
-                        const html = await resp.text();
-                        const parsed = this.parseMangaList(html);
-                        if (parsed.mangas && parsed.mangas.length >= 6) {
-                            return parsed;
+                        if (resp.ok) {
+                            const html = await resp.text();
+                            const parsed = this.parseMangaList(html);
+                            if (parsed.mangas && parsed.mangas.length >= 6) {
+                                return parsed;
+                            }
                         }
                     } catch(e) {}
                 }
 
-                // 2. Try standard directory endpoints
                 const endpoints = [
+                    `${BASE_URL}/browse?page=${p}`,
                     `${BASE_URL}/manga/?m_orderby=views&page=${p}`,
                     `${BASE_URL}/series/?page=${p}`,
-                    `${BASE_URL}/comics?page=${p}`,
-                    `${BASE_URL}/browse?page=${p}`
+                    `${BASE_URL}/comics?page=${p}`
                 ];
 
                 for (const ep of endpoints) {
                     try {
                         const resp = await fetch(ep);
+                        if (!resp.ok) continue;
                         const html = await resp.text();
                         const parsed = this.parseMangaList(html);
                         if (parsed.mangas && parsed.mangas.length > 0) {
@@ -62,8 +63,9 @@ enum MadaraScraper {
             },
 
             getLatestUpdates: async function(page) {
-                const p = page || 1;
+                const p = Math.max(1, page || 1);
                 const endpoints = [
+                    `${BASE_URL}/browse?page=${p}`,
                     `${BASE_URL}/manga/?m_orderby=latest&page=${p}`,
                     `${BASE_URL}/latest?page=${p}`,
                     `${BASE_URL}/`
@@ -72,6 +74,7 @@ enum MadaraScraper {
                 for (const ep of endpoints) {
                     try {
                         const resp = await fetch(ep);
+                        if (!resp.ok) continue;
                         const html = await resp.text();
                         const parsed = this.parseMangaList(html);
                         if (parsed.mangas && parsed.mangas.length > 0) {
@@ -80,23 +83,28 @@ enum MadaraScraper {
                     } catch(e) {}
                 }
 
-                return this.getPopularManga(page);
+                return this.getPopularManga(p);
             },
 
             searchManga: async function(query, filters, page) {
-                const p = page || 1;
+                if (typeof filters === "number") {
+                    page = filters;
+                    filters = [];
+                }
+                const p = Math.max(1, page || 1);
                 const q = encodeURIComponent((query || "").trim());
                 if (!q) return this.getPopularManga(p);
 
                 const endpoints = [
+                    `${BASE_URL}/browse?q=${q}&page=${p}`,
                     `${BASE_URL}/?s=${q}&post_type=wp-manga&page=${p}`,
-                    `${BASE_URL}/search?q=${q}&page=${p}`,
-                    `${BASE_URL}/browse?q=${q}&page=${p}`
+                    `${BASE_URL}/search?q=${q}&page=${p}`
                 ];
 
                 for (const ep of endpoints) {
                     try {
                         const resp = await fetch(ep);
+                        if (!resp.ok) continue;
                         const html = await resp.text();
                         const parsed = this.parseMangaList(html);
                         if (parsed.mangas && parsed.mangas.length > 0) {
@@ -121,8 +129,7 @@ enum MadaraScraper {
                                __yomi_attr(el, "", "href");
                     if (!link) continue;
 
-                    // Filter out navigation or chapter sub-links
-                    if (link.includes("/chapter") || link.endsWith("/comics") || link.endsWith("/series") || link.endsWith("/browse")) {
+                    if (link.includes("/chapter") || link.endsWith("/comics") || link.endsWith("/series") || link.endsWith("/browse") || link.endsWith("/manga")) {
                         continue;
                     }
                     if (!link.startsWith("http")) {
@@ -152,14 +159,14 @@ enum MadaraScraper {
             },
 
             getMangaDetails: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
 
                 const title = __yomi_text(html, "h1, .post-title h1, .entry-title, .series-title") || "Manga";
                 const desc = __yomi_text(html, ".description-summary, .manga-excerpt, .post-content, .synopsis, p.text--secondary") || "";
-                let thumb = __yomi_attr(html, ".summary_image img, figure img, .thumb img, .series-cover img", "data-src") ||
-                            __yomi_attr(html, ".summary_image img, figure img, .thumb img, .series-cover img", "src");
+                let thumb = __yomi_attr(html, ".summary_image img, figure img, .thumb img, .series-cover img, img[alt*='poster']", "data-src") ||
+                            __yomi_attr(html, ".summary_image img, figure img, .thumb img, .series-cover img, img[alt*='poster']", "src");
                 if (thumb && !thumb.startsWith("http")) {
                     thumb = `${BASE_URL}${thumb.startsWith('/') ? '' : '/'}${thumb}`;
                 }
@@ -167,13 +174,13 @@ enum MadaraScraper {
                 return {
                     title: title.trim(),
                     description: desc.trim(),
-                    thumbnailUrl: thumb,
+                    thumbnailUrl: thumb || "",
                     status: 1
                 };
             },
 
             getChapterList: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
 
@@ -184,9 +191,8 @@ enum MadaraScraper {
                 for (let idx = 0; idx < links.length; idx++) {
                     const el = links[idx];
                     let chUrl = __yomi_attr(el, "", "href");
-                    if (!chUrl || seen.has(chUrl)) continue;
+                    if (!chUrl) continue;
 
-                    // Match chapter pattern in link
                     const isChapterLink = chUrl.includes("/chapter") ||
                                           chUrl.match(/\\/series\\/[^\\/]+\\/[a-zA-Z0-9_-]+$/) ||
                                           chUrl.includes("/ch-") || chUrl.includes("/chapters/");
@@ -195,15 +201,17 @@ enum MadaraScraper {
                     if (!chUrl.startsWith("http")) {
                         chUrl = `${BASE_URL}${chUrl.startsWith('/') ? '' : '/'}${chUrl}`;
                     }
+                    if (seen.has(chUrl)) continue;
                     seen.add(chUrl);
 
-                    const name = __yomi_text(el, "") || `Chapter ${links.length - idx}`;
-                    const numMatch = name.match(/(?:chapter|ch\\.?)\\s*(\\d+(?:\\.\\d+)?)/i);
+                    const name = (__yomi_text(el, "") || `Chapter ${links.length - idx}`).trim();
+                    const numMatch = name.match(/(?:chapter|ch\\.?)\\s*(\\d+(?:\\.\\d+)?)/i) ||
+                                     chUrl.match(/\\/chapter[\\/-](\\d+(?:\\.\\d+)?)/i);
                     const chNum = numMatch ? parseFloat(numMatch[1]) : (links.length - idx);
 
                     chapters.push({
                         url: chUrl,
-                        name: name.trim(),
+                        name: name,
                         chapterNumber: isNaN(chNum) ? (links.length - idx) : chNum,
                         dateUpload: Date.now()
                     });
@@ -211,40 +219,55 @@ enum MadaraScraper {
                 return chapters;
             },
 
-            getPageList: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
-                const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
-                const html = await resp.text();
+            parsePageUrls: function(html) {
+                const urls = [];
+                const isPageImage = (u) => {
+                    if (!u || !u.startsWith("http")) return false;
+                    const lower = u.toLowerCase();
+                    if (lower.includes("/covers/") || lower.includes("thumbnail") || lower.includes("cover.") ||
+                        lower.includes("logo") || lower.includes("banner") || lower.includes("avatar")) {
+                        return false;
+                    }
+                    if (lower.endsWith(".gif") || lower.endsWith(".svg")) return false;
+                    return true;
+                };
 
-                let urls = [];
-                // 1. Target reader image selectors
+                // 1. Target reader DOM selectors
                 const selector = ".page-break img, .reading-content img, #readerarea img, .chapter-image img, .reader-images img";
                 const images = __yomi_selectAll(html, selector);
                 for (const img of images) {
                     const pageUrl = __yomi_attr(img, "img", "data-src") ||
-                                   __yomi_attr(img, "img", "data-lazy-src") ||
-                                   __yomi_attr(img, "img", "data-original") ||
-                                   __yomi_attr(img, "img", "src") ||
-                                   __yomi_attr(img, "", "data-src") ||
-                                   __yomi_attr(img, "", "src");
-                    if (pageUrl && pageUrl.length > 0 && !urls.includes(pageUrl)) {
-                        if (!pageUrl.includes("logo") && !pageUrl.includes("banner") && !pageUrl.endsWith(".gif") && !pageUrl.endsWith(".svg")) {
-                            urls.push(pageUrl);
-                        }
+                                    __yomi_attr(img, "img", "data-lazy-src") ||
+                                    __yomi_attr(img, "img", "data-original") ||
+                                    __yomi_attr(img, "img", "src") ||
+                                    __yomi_attr(img, "", "data-src") ||
+                                    __yomi_attr(img, "", "src");
+                    if (isPageImage(pageUrl) && !urls.includes(pageUrl)) {
+                        urls.push(pageUrl);
                     }
                 }
 
-                // 2. Direct CDN regex extraction fallback
+                // 2. Direct CDN / SSR JSON extraction (unescapes HTML &quot; and JSON \\/ for Astro/Next sites like Asura & Flame)
                 if (urls.length === 0) {
-                    const regex = /https?:\\/\\/[^\\s"'<>]+(?:asura-images|uploads\\/images|chapters|reader|storage)[^\\s"'<>]+\\.(?:webp|jpg|jpeg|png)(?:\\?[^\\s"'<>]*)?/gi;
+                    const normalized = html.replace(/&quot;/g, '"').replace(/\\\\\\//g, '/');
+                    const regex = /https?:\\/\\/[^\\s"'<>\\\\]+(?:asura-images\\/chapters|uploads\\/images\\/series|uploads\\/images|chapters|reader|storage)[^\\s"'<>\\\\]+\\.(?:webp|jpg|jpeg|png)(?:\\?[^\\s"'<>\\\\]*)?/gi;
                     let m;
-                    while ((m = regex.exec(html)) !== null) {
+                    while ((m = regex.exec(normalized)) !== null) {
                         const link = m[0];
-                        if (!urls.includes(link) && !link.includes("thumbnail") && !link.includes("cover") && !link.includes("logo") && !link.includes("banner")) {
+                        if (isPageImage(link) && !urls.includes(link)) {
                             urls.push(link);
                         }
                     }
                 }
+
+                return urls;
+            },
+
+            getPageList: async function(url) {
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
+                const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
+                const html = await resp.text();
+                const urls = this.parsePageUrls(html);
 
                 return urls.map(pageUrl => ({
                     url: pageUrl,

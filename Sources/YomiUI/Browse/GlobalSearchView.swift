@@ -1,14 +1,17 @@
 import SwiftUI
 import YomiCore
+import YomiDatabase
 
 /// Cross-source search. Runs sequentially so Cloudflare challenges are presented one at a time
-/// instead of spawning a dozen competing verification sheets.
+/// instead of spawning competing verification sheets.
 public struct GlobalSearchView: View {
     public let sources: [any SourceProtocol]
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var query: String = ""
     @State private var selectedSourceId: Int64? = nil
     @State private var results: [SearchHit] = []
+    @State private var libraryKeys: Set<String> = []
     @State private var isSearching: Bool = false
     @State private var searchedCount: Int = 0
     @State private var totalCount: Int = 0
@@ -18,8 +21,16 @@ public struct GlobalSearchView: View {
     @State private var searchTask: Task<Void, Never>?
     @State private var searchGeneration: Int = 0
 
+    private let mangaRepo = MangaRepository()
+
     public init(sources: [any SourceProtocol]) {
         self.sources = sources
+    }
+
+    private var gridColumns: [GridItem] {
+        let minWidth: CGFloat = horizontalSizeClass == .regular ? 132 : 108
+        let maxWidth: CGFloat = horizontalSizeClass == .regular ? 176 : 158
+        return [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth), spacing: 12)]
     }
 
     private var selectedSources: [any SourceProtocol] {
@@ -33,11 +44,6 @@ public struct GlobalSearchView: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 18) {
-                    YomiScreenHeader(
-                        title: "Search",
-                        subtitle: "Find a title across your installed sources"
-                    )
-
                     searchControls
 
                     if isSearching {
@@ -60,21 +66,26 @@ public struct GlobalSearchView: View {
                         YomiEmptyState(
                             icon: "text.magnifyingglass",
                             title: "Search Every Source",
-                            message: "Enter a title, author, or keyword. Yomi searches locally installed extensions one at a time."
+                            message: "Enter a title, author, or keyword. Yomi searches your installed extensions one at a time."
                         )
                     }
                 }
                 .padding(.horizontal, YomiTheme.contentPadding)
-                .padding(.top, 16)
+                .padding(.top, 12)
                 .padding(.bottom, 30)
             }
             .scrollIndicators(.hidden)
         }
-        .navigationTitle("Search")
+        .navigationTitle("Global Search")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar(.visible, for: .navigationBar)
         #endif
-        .onDisappear { searchTask?.cancel() }
+        .onAppear { loadLibraryKeys() }
+        .onDisappear {
+            searchTask?.cancel()
+            isSearching = false
+        }
     }
 
     private var searchControls: some View {
@@ -171,17 +182,14 @@ public struct GlobalSearchView: View {
                 subtitle: "\(results.count) across \(Set(results.map(\.sourceId)).count) source(s)"
             )
 
-            LazyVGrid(
-                columns: [GridItem(.adaptive(minimum: 108, maximum: 158), spacing: 12)],
-                alignment: .leading,
-                spacing: 16
-            ) {
+            LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 16) {
                 ForEach(results) { hit in
+                    let resolved = resolvedManga(hit.manga)
                     NavigationLink {
-                        MangaDetailView(manga: hit.manga)
+                        MangaDetailView(manga: resolved)
                     } label: {
                         VStack(alignment: .leading, spacing: 5) {
-                            MangaGridCard(manga: hit.manga, showsLibraryBadge: true)
+                            MangaGridCard(manga: resolved, showsLibraryBadge: true)
                             Text(hit.sourceName)
                                 .font(YomiFont.micro)
                                 .foregroundStyle(YomiTheme.textTertiary)
@@ -191,6 +199,23 @@ public struct GlobalSearchView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            }
+        }
+    }
+
+    private func resolvedManga(_ manga: Manga) -> Manga {
+        var copy = manga
+        if libraryKeys.contains("\(manga.sourceId)|\(manga.url)") {
+            copy.inLibrary = true
+        }
+        return copy
+    }
+
+    private func loadLibraryKeys() {
+        Task {
+            guard let library = try? await mangaRepo.getLibraryMangas() else { return }
+            await MainActor.run {
+                libraryKeys = Set(library.map { "\($0.sourceId)|\($0.url)" })
             }
         }
     }
@@ -212,6 +237,14 @@ public struct GlobalSearchView: View {
         totalCount = targetSources.count
 
         searchTask = Task {
+            defer {
+                Task { @MainActor in
+                    if generation == searchGeneration {
+                        isSearching = false
+                    }
+                }
+            }
+
             var seen = Set<String>()
             for source in targetSources {
                 if Task.isCancelled { break }
@@ -222,8 +255,8 @@ public struct GlobalSearchView: View {
 
                 do {
                     let page = try await source.searchManga(query: trimmed, filters: [], page: 1)
+                    if Task.isCancelled { break }
                     await MainActor.run {
-                        // A stopped or superseded search must never leak results into the new one.
                         guard generation == searchGeneration else { return }
                         for manga in page.mangas {
                             guard !seen.contains(manga.stableId) else { continue }
@@ -239,17 +272,13 @@ public struct GlobalSearchView: View {
                         searchedCount += 1
                     }
                 } catch {
+                    if Task.isCancelled { break }
                     await MainActor.run {
                         guard generation == searchGeneration else { return }
                         failedCount += 1
                         searchedCount += 1
                     }
                 }
-            }
-
-            await MainActor.run {
-                guard generation == searchGeneration else { return }
-                isSearching = false
             }
         }
     }

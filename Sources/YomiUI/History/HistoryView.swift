@@ -6,6 +6,7 @@ import YomiDatabase
 public struct HistoryView: View {
     @State private var historyItems: [HistoryItem] = []
     @State private var isLoading: Bool = false
+    @State private var hasLoadedOnce: Bool = false
     @State private var searchQuery: String = ""
     @State private var filter: HistoryFilter = .all
     @State private var showingClearConfirmation: Bool = false
@@ -50,12 +51,13 @@ public struct HistoryView: View {
         var week: [HistoryItem] = []
         var older: [HistoryItem] = []
 
+        let now = Date()
         for item in filteredHistory {
-            if calendar.isDateInToday(item.readAt) {
+            if calendar.isDateInToday(item.readAt) || item.readAt > now {
                 today.append(item)
             } else if calendar.isDateInYesterday(item.readAt) {
                 yesterday.append(item)
-            } else if let days = calendar.dateComponents([.day], from: item.readAt, to: Date()).day, days <= 7 {
+            } else if let days = calendar.dateComponents([.day], from: item.readAt, to: now).day, (0...7).contains(days) {
                 week.append(item)
             } else {
                 older.append(item)
@@ -108,7 +110,7 @@ public struct HistoryView: View {
                         .padding(.bottom, 24)
                     }
                     .scrollIndicators(.hidden)
-                    .refreshable { await loadHistory() }
+                    .refreshable { await loadHistory(showsSpinner: false) }
                 }
             }
             .navigationTitle("History")
@@ -157,7 +159,15 @@ public struct HistoryView: View {
             } message: {
                 Text("Titles in your library and downloaded chapters are kept.")
             }
-            .task { await loadHistory() }
+            .task {
+                await loadHistory(showsSpinner: !hasLoadedOnce)
+                hasLoadedOnce = true
+            }
+            .onAppear {
+                if hasLoadedOnce {
+                    Task { await loadHistory(showsSpinner: false) }
+                }
+            }
         }
     }
 
@@ -227,39 +237,43 @@ public struct HistoryView: View {
             Button {
                 openDetail(for: item)
             } label: {
-                YomiCoverImage(
-                    urlString: item.effectiveThumbnailUrl,
-                    title: item.mangaTitle,
-                    cornerRadius: 6
-                )
-                .frame(width: 44, height: 62)
-                .clipped()
+                HStack(spacing: 12) {
+                    YomiCoverImage(
+                        urlString: item.effectiveThumbnailUrl,
+                        title: item.mangaTitle,
+                        cornerRadius: 6,
+                        sourceId: item.sourceId
+                    )
+                    .frame(width: 44, height: 62)
+                    .clipped()
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.mangaTitle)
+                            .font(YomiFont.cardTitle)
+                            .foregroundStyle(YomiTheme.textPrimary)
+                            .lineLimit(1)
+
+                        Text(item.displayChapterTitle)
+                            .font(YomiFont.caption)
+                            .foregroundStyle(YomiTheme.textSecondary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            YomiTag(
+                                item.isRead ? "COMPLETED" : "P. \(item.lastPageRead + 1)",
+                                tint: item.isRead ? YomiTheme.success : YomiTheme.accentStrong
+                            )
+                            Text(YomiFormatters.relativeDate(from: item.readAt))
+                                .font(YomiFont.micro)
+                                .foregroundStyle(YomiTheme.textTertiary)
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.mangaTitle)
-                    .font(YomiFont.cardTitle)
-                    .foregroundStyle(YomiTheme.textPrimary)
-                    .lineLimit(1)
-
-                Text(item.displayChapterTitle)
-                    .font(YomiFont.caption)
-                    .foregroundStyle(YomiTheme.textSecondary)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    YomiTag(
-                        item.isRead ? "COMPLETED" : "P. \(item.lastPageRead + 1)",
-                        tint: item.isRead ? YomiTheme.success : YomiTheme.accentStrong
-                    )
-                    Text(relativeTime(item.readAt))
-                        .font(YomiFont.micro)
-                        .foregroundStyle(YomiTheme.textTertiary)
-                }
-            }
-
-            Spacer(minLength: 4)
 
             Button {
                 resume(item)
@@ -267,11 +281,12 @@ public struct HistoryView: View {
                 Image(systemName: item.isRead ? "arrow.counterclockwise" : "play.fill")
                     .font(.system(size: 10, weight: .bold))
                     .foregroundStyle(.white)
-                    .frame(width: 28, height: 28)
+                    .frame(width: 30, height: 30)
                     .background(YomiTheme.accent)
                     .clipShape(Circle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(item.isRead ? "Read again" : "Resume reading")
         }
         .padding(.vertical, 8)
         .overlay(alignment: .bottom) {
@@ -304,14 +319,17 @@ public struct HistoryView: View {
                 ? "Chapters you read will appear here with instant resume."
                 : "No history entries match your current filter.",
             actionTitle: historyItems.isEmpty ? nil : "Clear Filter",
-            action: historyItems.isEmpty ? nil : { filter = .all }
+            action: historyItems.isEmpty ? nil : {
+                filter = .all
+                searchQuery = ""
+            }
         )
     }
 
     // MARK: - Actions
 
-    private func loadHistory() async {
-        isLoading = true
+    private func loadHistory(showsSpinner: Bool = true) async {
+        if showsSpinner { isLoading = true }
         historyItems = (try? await historyRepo.getHistory(limit: 250)) ?? []
         isLoading = false
     }
@@ -345,14 +363,8 @@ public struct HistoryView: View {
     private func clearAllHistory() {
         Task {
             try? await historyRepo.clearAllHistory()
-            await loadHistory()
+            await loadHistory(showsSpinner: false)
         }
-    }
-
-    private func relativeTime(_ date: Date) -> String {
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
     }
 }
 

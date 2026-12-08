@@ -45,20 +45,30 @@ public enum BiometricType: Sendable {
 public final class BiometricSecurityManager: @unchecked Sendable {
     public static let shared = BiometricSecurityManager()
 
+    @ObservationIgnored private let defaults: UserDefaults
+
     public var isAppLockEnabled: Bool {
-        didSet { UserDefaults.standard.set(isAppLockEnabled, forKey: "yomi_app_lock_enabled") }
+        didSet {
+            defaults.set(isAppLockEnabled, forKey: "yomi_app_lock_enabled")
+            if !isAppLockEnabled {
+                isUnlocked = true
+                lastBackgroundTime = nil
+            }
+        }
     }
     public var gracePeriod: LockGracePeriod {
-        didSet { UserDefaults.standard.set(gracePeriod.rawValue, forKey: "yomi_lock_grace_period") }
+        didSet { defaults.set(gracePeriod.rawValue, forKey: "yomi_lock_grace_period") }
     }
     public var isUnlocked: Bool = false
     public var lastBackgroundTime: Date?
 
-    private init() {
-        self.isAppLockEnabled = UserDefaults.standard.bool(forKey: "yomi_app_lock_enabled")
-        let savedGrace = UserDefaults.standard.integer(forKey: "yomi_lock_grace_period")
+    internal init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        let enabled = defaults.bool(forKey: "yomi_app_lock_enabled")
+        self.isAppLockEnabled = enabled
+        let savedGrace = defaults.integer(forKey: "yomi_lock_grace_period")
         self.gracePeriod = LockGracePeriod(rawValue: savedGrace) ?? .immediately
-        self.isUnlocked = !isAppLockEnabled
+        self.isUnlocked = !enabled
     }
 
     /// Evaluates device hardware for biometric support.
@@ -115,17 +125,21 @@ public final class BiometricSecurityManager: @unchecked Sendable {
     public func handleAppWillEnterForeground() {
         guard isAppLockEnabled else {
             isUnlocked = true
+            lastBackgroundTime = nil
             return
         }
 
+        // Only re-lock if the app actually entered the background; transient .inactive -> .active
+        // transitions (e.g. Face ID sheet, Control Center, Notification Center) leave lastBackgroundTime nil.
         guard let lastBackground = lastBackgroundTime else {
-            isUnlocked = false
             return
         }
 
+        lastBackgroundTime = nil
         let elapsed = Date().timeIntervalSince(lastBackground)
-        if elapsed > Double(gracePeriod.rawValue) {
+        if elapsed >= Double(gracePeriod.rawValue) {
             isUnlocked = false
+            PrivacyManager.shared.relockAllCategories()
         }
     }
 
@@ -133,6 +147,7 @@ public final class BiometricSecurityManager: @unchecked Sendable {
     public func lockImmediately() {
         if isAppLockEnabled {
             isUnlocked = false
+            PrivacyManager.shared.relockAllCategories()
         }
     }
 }

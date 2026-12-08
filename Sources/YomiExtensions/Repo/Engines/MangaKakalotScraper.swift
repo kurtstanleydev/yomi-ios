@@ -39,14 +39,16 @@ enum MangaKakalotScraper {
             },
 
             getPopularManga: async function(page) {
-                const url = (page <= 1) ? BASE_URL : `${BASE_URL}/manga-list/hot-manga?page=${page}`;
+                const p = Math.max(1, page || 1);
+                const url = `${BASE_URL}/manga-list/hot-manga?page=${p}`;
                 const resp = await fetch(url, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
                 return this.parseMangaList(html);
             },
 
             getLatestUpdates: async function(page) {
-                const url = (page <= 1) ? BASE_URL : `${BASE_URL}/manga-list/latest-manga?page=${page}`;
+                const p = Math.max(1, page || 1);
+                const url = `${BASE_URL}/manga-list/latest-manga?page=${p}`;
                 const resp = await fetch(url, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
                 return this.parseMangaList(html);
@@ -57,7 +59,7 @@ enum MangaKakalotScraper {
                     page = filters;
                     filters = [];
                 }
-                const p = page || 1;
+                const p = Math.max(1, page || 1);
                 const trimmed = (query || "").trim();
 
                 let genreParam = "all";
@@ -67,8 +69,7 @@ enum MangaKakalotScraper {
                 if (Array.isArray(filters)) {
                     for (const f of filters) {
                         if (f.id === "genre" && f.selectedIndex > 0 && f.values && f.values[f.selectedIndex]) {
-                            const val = f.values[f.selectedIndex].toLowerCase().replace(/\\s+/g, "-");
-                            genreParam = val;
+                            genreParam = f.values[f.selectedIndex].toLowerCase().replace(/\\s+/g, "-");
                         } else if (f.id === "status" && f.selectedIndex > 0 && f.values && f.values[f.selectedIndex]) {
                             statusParam = f.values[f.selectedIndex].toLowerCase();
                         } else if (f.id === "sort" && f.selectedIndex > 0 && f.values && f.values[f.selectedIndex]) {
@@ -129,7 +130,10 @@ enum MangaKakalotScraper {
             },
 
             parseMangaList: function(html) {
-                const items = __yomi_selectAll(html, ".itemupdate, .list-truyen-item-wrap, .list-comic-item-wrap, .list-story-item, .content-genres-item, .story_item");
+                let items = __yomi_selectAll(html, ".list-comic-item-wrap, .list-truyen-item-wrap");
+                if (!items || items.length === 0) {
+                    items = __yomi_selectAll(html, ".itemupdate, .list-story-item, .content-genres-item, .story_item");
+                }
                 const mangas = [];
                 const seen = new Set();
                 for (const item of items) {
@@ -144,8 +148,9 @@ enum MangaKakalotScraper {
                     }
                     seen.add(link);
 
-                    let title = __yomi_attr(item, "a[href*='/manga/']", "title") ||
-                                __yomi_text(item, "h3 a, a.item-title, h3, h4, .title, .story_name a") ||
+                    let title = __yomi_text(item, "h3 a, a.item-title, .story_name a") ||
+                                __yomi_attr(item, "a[href*='/manga/']", "title") ||
+                                __yomi_text(item, "h3, h4, .title") ||
                                 __yomi_attr(item, "img", "alt") ||
                                 __yomi_attr(item, "", "title") ||
                                 __yomi_text(item, "");
@@ -164,33 +169,69 @@ enum MangaKakalotScraper {
                 return { mangas, hasNextPage: mangas.length >= 15 };
             },
 
-            getMangaDetails: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
-                const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
-                const html = await resp.text();
-                const title = __yomi_text(html, "h1, .story-info-right h1, .manga-info-top h1") || "Manga";
-                const desc = __yomi_text(html, ".description, #panel-story-info-description, .panel-story-info-description, .story-info-right-extent") || "";
-                let thumb = __yomi_attr(html, ".story-info-left img, .info-image img, .manga-info-top img", "src");
+            parseMangaDetails: function(html) {
+                const title = __yomi_text(html, ".manga-info-text h1, .story-info-right h1, .manga-info-top h1, h1") || "Manga";
+                let desc = __yomi_text(html, "#contentBox, #panel-story-info-description, .panel-story-info-description, .description") || "";
+                desc = desc.replace(/^[^:]{1,120}summary\\s*:\\s*/i, "").trim();
+
+                let thumb = __yomi_attr(html, ".manga-info-pic img, .story-info-left img, .info-image img, .manga-info-top img", "data-src") ||
+                            __yomi_attr(html, ".manga-info-pic img, .story-info-left img, .info-image img, .manga-info-top img", "src");
                 if (thumb && !thumb.startsWith("http")) {
                     thumb = `${BASE_URL}${thumb.startsWith('/') ? '' : '/'}${thumb}`;
                 }
+
+                let author = "";
+                let status = 1;
+                const infoItems = __yomi_selectAll(html, "ul.manga-info-text li, .variations-tableInfo tr");
+                for (const li of infoItems) {
+                    const text = (__yomi_text(li, "") || "").trim();
+                    const lower = text.toLowerCase();
+                    if (lower.startsWith("author")) {
+                        author = text.replace(/^author\\(s\\)\\s*:\\s*/i, "").replace(/^author\\s*:\\s*/i, "").trim();
+                    } else if (lower.startsWith("status")) {
+                        if (lower.includes("completed")) status = 2;
+                        else if (lower.includes("ongoing")) status = 1;
+                    }
+                }
+
+                const genreNodes = __yomi_selectAll(html, "ul.manga-info-text a[href*='/genre/'], .genres a");
+                const genres = [];
+                for (const g of genreNodes) {
+                    const name = (__yomi_text(g, "") || "").trim();
+                    if (name && !genres.includes(name)) genres.push(name);
+                }
+
                 return {
                     title: title.trim(),
-                    description: desc.trim(),
-                    thumbnailUrl: thumb,
-                    status: 1
+                    author: author,
+                    description: desc,
+                    genres: genres,
+                    thumbnailUrl: thumb || "",
+                    status: status
                 };
             },
 
-            getChapterList: async function(url) {
-                let fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url}`;
-                fullUrl = fullUrl.replace(/:\\/\\/www\\.mangakakalot\\.gg/g, "://www.mangakakalove.com")
-                                 .replace(/:\\/\\/mangakakalot\\.gg/g, "://www.mangakakalove.com")
-                                 .replace(/:\\/\\/www\\.mangakakalot\\.com/g, "://www.mangakakalove.com")
-                                 .replace(/:\\/\\/mangakakalot\\.com/g, "://www.mangakakalove.com");
-                if (fullUrl.includes("mangakakalove.com/chapter/")) {
-                    fullUrl = fullUrl.replace("mangakakalove.com/chapter/", "mangakakalove.com/manga/");
+            getMangaDetails: async function(url) {
+                const fullUrl = this.canonicalize(url);
+                const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
+                const html = await resp.text();
+                return this.parseMangaDetails(html);
+            },
+
+            canonicalize: function(url) {
+                let target = (url || "").trim();
+                target = target.replace(/:\\/\\/(?:www\\.)?(?:mangakakalot\\.(?:com|gg|tv|org)|mangagoku\\.com|manganato\\.com|chapmanganato\\.to|natomanga\\.com|nelomanga\\.com)/gi, "://www.mangakakalove.com");
+                if (target.includes("mangakakalove.com/chapter/")) {
+                    target = target.replace("mangakakalove.com/chapter/", "mangakakalove.com/manga/");
                 }
+                if (!target.startsWith("http")) {
+                    target = `${BASE_URL}${target.startsWith('/') ? '' : '/'}${target}`;
+                }
+                return target;
+            },
+
+            getChapterList: async function(url) {
+                const fullUrl = this.canonicalize(url);
 
                 let slug = "";
                 const slugMatch = fullUrl.match(/\\/manga\\/([^\\/\\?#]+)/);
@@ -200,36 +241,38 @@ enum MangaKakalotScraper {
 
                 if (slug) {
                     try {
-                        const apiUrl = `https://www.mangakakalove.com/api/manga/${slug}/chapters?limit=-1`;
+                        const apiUrl = `${BASE_URL}/api/manga/${slug}/chapters?limit=-1`;
                         const apiResp = await fetch(apiUrl, {
                             headers: {
                                 "Referer": fullUrl,
                                 "Accept": "application/json"
                             }
                         });
-                        const apiData = await apiResp.json();
-                        if (apiData && apiData.success && apiData.data && Array.isArray(apiData.data.chapters)) {
-                            const chapters = [];
-                            const list = apiData.data.chapters;
-                            for (let i = 0; i < list.length; i++) {
-                                const ch = list[i];
-                                const chSlug = ch.chapter_slug || `chapter-${ch.chapter_num || (list.length - i)}`;
-                                const chUrl = `https://www.mangakakalove.com/manga/${slug}/${chSlug}`;
-                                const name = ch.chapter_name || `Chapter ${ch.chapter_num || (list.length - i)}`;
-                                let dateUpload = Date.now();
-                                if (ch.updated_at) {
-                                    const parsed = Date.parse(ch.updated_at);
-                                    if (!isNaN(parsed)) dateUpload = parsed;
+                        if (apiResp.ok) {
+                            const apiData = await apiResp.json();
+                            if (apiData && apiData.success && apiData.data && Array.isArray(apiData.data.chapters)) {
+                                const chapters = [];
+                                const list = apiData.data.chapters;
+                                for (let i = 0; i < list.length; i++) {
+                                    const ch = list[i];
+                                    const chSlug = ch.chapter_slug || `chapter-${ch.chapter_num || (list.length - i)}`;
+                                    const chUrl = `${BASE_URL}/manga/${slug}/${chSlug}`;
+                                    const name = ch.chapter_name || `Chapter ${ch.chapter_num || (list.length - i)}`;
+                                    let dateUpload = Date.now();
+                                    if (ch.updated_at) {
+                                        const parsed = Date.parse(ch.updated_at);
+                                        if (!isNaN(parsed)) dateUpload = parsed;
+                                    }
+                                    chapters.push({
+                                        url: chUrl,
+                                        name: name.trim(),
+                                        chapterNumber: typeof ch.chapter_num === "number" ? ch.chapter_num : (list.length - i),
+                                        dateUpload: dateUpload
+                                    });
                                 }
-                                chapters.push({
-                                    url: chUrl,
-                                    name: name.trim(),
-                                    chapterNumber: typeof ch.chapter_num === "number" ? ch.chapter_num : (list.length - i),
-                                    dateUpload: dateUpload
-                                });
-                            }
-                            if (chapters.length > 0) {
-                                return chapters;
+                                if (chapters.length > 0) {
+                                    return chapters;
+                                }
                             }
                         }
                     } catch(e) {}
@@ -246,16 +289,17 @@ enum MangaKakalotScraper {
                     const link = links[idx];
                     let chUrl = __yomi_attr(link, "", "href");
                     if (!chUrl || seen.has(chUrl)) continue;
-                    if (!chUrl.startsWith("http")) {
-                        chUrl = `${BASE_URL}${chUrl.startsWith('/') ? '' : '/'}${chUrl}`;
-                    }
+                    chUrl = this.canonicalize(chUrl);
+                    if (seen.has(chUrl)) continue;
                     seen.add(chUrl);
 
                     const name = __yomi_text(link, "") || `Chapter ${links.length - idx}`;
+                    const numMatch = chUrl.match(/chapter[-_](\\d+(?:\\.\\d+)?)/i) || name.match(/(?:chapter|ch\\.?)\\s*(\\d+(?:\\.\\d+)?)/i);
+                    const chNum = numMatch ? parseFloat(numMatch[1]) : (links.length - idx);
                     chapters.push({
                         url: chUrl,
                         name: name.trim(),
-                        chapterNumber: links.length - idx,
+                        chapterNumber: isNaN(chNum) ? (links.length - idx) : chNum,
                         dateUpload: Date.now()
                     });
                 }
@@ -263,17 +307,20 @@ enum MangaKakalotScraper {
             },
 
             getPageList: async function(url) {
-                let target = (url || "");
-                target = target.replace(/:\\/\\/(?:www\\.)?(?:mangakakalot\\.(?:com|gg|tv)|manganato\\.com|chapmanganato\\.to|natomanga\\.com)/g, "://www.mangakakalove.com");
-                if (target.includes("mangakakalove.com/chapter/")) {
-                    target = target.replace("mangakakalove.com/chapter/", "mangakakalove.com/manga/");
-                }
-                const fullUrl = target.startsWith("http") ? target : `${BASE_URL}${target.startsWith('/') ? '' : '/'}${target}`;
+                const fullUrl = this.canonicalize(url);
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
-                
+
                 let urls = [];
-                // 1. Native SwiftSoup batch attribute extraction
+                const isValidPageImage = (u) => {
+                    if (!u || !u.startsWith("http")) return false;
+                    const lower = u.toLowerCase();
+                    if (lower.includes("loadingimg") || lower.includes("404-avatar") || lower.includes("logo") || lower.includes("avatar")) return false;
+                    if (lower.endsWith(".gif") || lower.endsWith(".svg")) return false;
+                    return true;
+                };
+
+                // 1. Native SwiftSoup batch attribute extraction scoped to chapter reader
                 if (typeof __yomi_attrAll === "function") {
                     const selector = ".container-chapter-reader img, img.img-loading, #readerarea img";
                     const dataSrcs = __yomi_attrAll(html, selector, "data-src");
@@ -281,11 +328,8 @@ enum MangaKakalotScraper {
                     const count = Math.max(dataSrcs.length, srcs.length);
                     for (let i = 0; i < count; i++) {
                         const u = (dataSrcs[i] && dataSrcs[i].length > 0) ? dataSrcs[i] : (srcs[i] || "");
-                        if (u && u.length > 0 && !urls.includes(u)) {
-                            // Filter out loading animations and placeholders
-                            if (!u.includes("loadingimg") && !u.endsWith(".gif") && !u.endsWith(".svg")) {
-                                urls.push(u);
-                            }
+                        if (isValidPageImage(u) && !urls.includes(u)) {
+                            urls.push(u);
                         }
                     }
                 }
@@ -295,24 +339,22 @@ enum MangaKakalotScraper {
                     const images = __yomi_selectAll(html, ".container-chapter-reader img, img.img-loading, #readerarea img");
                     for (const img of images) {
                         const pageUrl = __yomi_attr(img, "img", "data-src") ||
-                                       __yomi_attr(img, "img", "src") ||
-                                       __yomi_attr(img, "", "data-src") ||
-                                       __yomi_attr(img, "", "src");
-                        if (pageUrl && pageUrl.length > 0 && !urls.includes(pageUrl)) {
-                            if (!pageUrl.includes("loadingimg") && !pageUrl.endsWith(".gif") && !pageUrl.endsWith(".svg")) {
-                                urls.push(pageUrl);
-                            }
+                                        __yomi_attr(img, "img", "src") ||
+                                        __yomi_attr(img, "", "data-src") ||
+                                        __yomi_attr(img, "", "src");
+                        if (isValidPageImage(pageUrl) && !urls.includes(pageUrl)) {
+                            urls.push(pageUrl);
                         }
                     }
                 }
 
-                // 3. Fallback regex extraction
+                // 3. Fallback regex extraction (excluding /thumb/ covers)
                 if (urls.length === 0) {
                     const regex = /<img[^>]+(?:data-src|src)=["'](https?:\\/\\/[^"']+)["'][^>]*>/gi;
                     let m;
                     while ((m = regex.exec(html)) !== null) {
                         const link = m[1];
-                        if (!urls.includes(link) && !link.includes("loadingimg") && !link.includes("logo") && !link.includes("avatar") && !link.endsWith(".gif") && !link.endsWith(".svg")) {
+                        if (isValidPageImage(link) && !link.toLowerCase().includes("/thumb/") && !urls.includes(link)) {
                             urls.push(link);
                         }
                     }
@@ -320,7 +362,7 @@ enum MangaKakalotScraper {
 
                 return urls.map(pageUrl => ({
                     url: pageUrl,
-                    headers: { "Referer": "https://www.mangakakalove.com/" }
+                    headers: { "Referer": BASE_URL + "/" }
                 }));
             }
         };

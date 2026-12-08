@@ -49,7 +49,21 @@ public final class SourceMigrationTool: Sendable {
 
         // 1. Fetch current chapters to preserve read progress
         let oldChapters = try await chapterRepo.getChapters(forMangaId: mangaId)
-        let oldChapterMap = Dictionary(grouping: oldChapters, by: { $0.chapterNumber }).compactMapValues { $0.first }
+        var oldByNumber: [Float: Chapter] = [:]
+        var oldByName: [String: Chapter] = [:]
+        for ch in oldChapters {
+            if ch.chapterNumber >= 0 {
+                if let existing = oldByNumber[ch.chapterNumber] {
+                    if ch.read && !existing.read { oldByNumber[ch.chapterNumber] = ch }
+                } else {
+                    oldByNumber[ch.chapterNumber] = ch
+                }
+            }
+            let normalizedName = ch.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !normalizedName.isEmpty && oldByName[normalizedName] == nil {
+                oldByName[normalizedName] = ch
+            }
+        }
 
         // 2. Fetch fresh chapter list from the new source
         let newChapters = try await targetSource.getChapterList(manga: targetManga)
@@ -62,7 +76,15 @@ public final class SourceMigrationTool: Sendable {
             var updated = fresh
             updated.mangaId = mangaId
 
-            if let old = oldChapterMap[fresh.chapterNumber] {
+            let matchedOld: Chapter?
+            if fresh.chapterNumber >= 0, let byNum = oldByNumber[fresh.chapterNumber] {
+                matchedOld = byNum
+            } else {
+                let normalizedName = fresh.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                matchedOld = oldByName[normalizedName]
+            }
+
+            if let old = matchedOld {
                 updated.read = old.read
                 updated.bookmark = old.bookmark
                 updated.lastPageRead = old.lastPageRead
@@ -71,7 +93,7 @@ public final class SourceMigrationTool: Sendable {
             reconciledChapters.append(updated)
         }
 
-        // 4. Update Manga entity with new sourceId and url
+        // 4. Update Manga entity with new sourceId and url (preserving primary key & library state)
         var updatedManga = manga
         updatedManga.sourceId = targetSource.manifest.id
         updatedManga.url = targetManga.url
@@ -81,8 +103,8 @@ public final class SourceMigrationTool: Sendable {
 
         try await mangaRepo.upsert(updatedManga)
 
-        // 5. Replace chapters in database
-        _ = try await chapterRepo.syncChapters(reconciledChapters, forMangaId: mangaId)
+        // 5. Atomically replace old source chapters so no stale duplicate chapters remain
+        _ = try await chapterRepo.replaceChapters(reconciledChapters, forMangaId: mangaId)
 
         return MigrationResult(
             mangaTitle: manga.title,

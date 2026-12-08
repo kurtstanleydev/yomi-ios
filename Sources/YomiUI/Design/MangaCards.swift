@@ -28,7 +28,8 @@ public struct MangaGridCard: View {
                 YomiCoverImage(
                     urlString: manga.effectiveThumbnailUrl,
                     title: manga.title,
-                    cornerRadius: 8
+                    cornerRadius: 8,
+                    sourceId: manga.sourceId
                 )
                 .aspectRatio(3.0 / 4.2, contentMode: .fit)
 
@@ -115,7 +116,8 @@ public struct MangaListRow: View {
             YomiCoverImage(
                 urlString: manga.effectiveThumbnailUrl,
                 title: manga.title,
-                cornerRadius: 6
+                cornerRadius: 6,
+                sourceId: manga.sourceId
             )
             .frame(width: 52, height: 74)
             .clipped()

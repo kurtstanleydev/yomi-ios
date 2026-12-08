@@ -25,18 +25,39 @@ struct ReaderChapterListSheet: View {
             ZStack {
                 ReaderPalette.background.ignoresSafeArea()
 
-                ScrollView {
-                    LazyVStack(spacing: 6) {
-                        searchField
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 6) {
+                            searchField
 
-                        ForEach(filteredChapters, id: \.stableId) { chapter in
-                            chapterRow(chapter)
+                            if filteredChapters.isEmpty {
+                                VStack(spacing: 8) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 22, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.32))
+                                    Text("No matching chapters")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(.white.opacity(0.62))
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 36)
+                            } else {
+                                ForEach(filteredChapters, id: \.stableId) { chapter in
+                                    chapterRow(chapter)
+                                        .id(chapter.stableId)
+                                }
+                            }
                         }
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 12)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 12)
+                    .scrollIndicators(.hidden)
+                    .onAppear {
+                        guard let currentChapterId,
+                              let target = chapters.first(where: { $0.id == currentChapterId }) else { return }
+                        proxy.scrollTo(target.stableId, anchor: .center)
+                    }
                 }
-                .scrollIndicators(.hidden)
             }
             .navigationTitle("Chapters")
             #if os(iOS)
@@ -77,7 +98,7 @@ struct ReaderChapterListSheet: View {
     }
 
     private func chapterRow(_ chapter: Chapter) -> some View {
-        let isCurrent = chapter.id == currentChapterId
+        let isCurrent = currentChapterId != nil && chapter.id == currentChapterId
         return Button {
             onSelect(chapter)
         } label: {

@@ -3,53 +3,7 @@ import Network
 import Observation
 import YomiCore
 
-public enum DownloadStatus: Sendable, Equatable {
-    case queued
-    case downloading(progress: Float, current: Int, total: Int)
-    case completed(path: String)
-    case failed(error: String)
-    case paused
-}
-
-/// A completed chapter archive discovered on disk.
-public struct DownloadedChapterFile: Identifiable, Hashable, Sendable {
-    public var id: String { "\(mangaId)_\(chapterId)" }
-    public let mangaId: Int64
-    public let chapterId: Int64
-    public let fileURL: URL
-    public let byteCount: Int64
-
-    public init(mangaId: Int64, chapterId: Int64, fileURL: URL, byteCount: Int64) {
-        self.mangaId = mangaId
-        self.chapterId = chapterId
-        self.fileURL = fileURL
-        self.byteCount = byteCount
-    }
-}
-
-public struct DownloadJob: Identifiable, Sendable {
-    public let id: UUID
-    public let manga: Manga
-    public let chapter: Chapter
-    public let source: any SourceProtocol
-    public var status: DownloadStatus
-
-    public init(
-        id: UUID = UUID(),
-        manga: Manga,
-        chapter: Chapter,
-        source: any SourceProtocol,
-        status: DownloadStatus = .queued
-    ) {
-        self.id = id
-        self.manga = manga
-        self.chapter = chapter
-        self.source = source
-        self.status = status
-    }
-}
-
-/// Central manager orchestrating background URLSession downloads and .cbz archive generation.
+/// Central manager orchestrating background downloads and .cbz archive generation.
 @Observable
 public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     public static let shared = DownloadManager()
@@ -58,44 +12,70 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
     public private(set) var isProcessing: Bool = false
     public var backgroundCompletionHandler: (() -> Void)?
 
-    private var backgroundSession: URLSession!
-    private let queueLock = NSLock()
-    private let pathMonitor = NWPathMonitor()
-    private let pathMonitorQueue = DispatchQueue(label: "com.yomi.downloader.network")
-    private var hasWiFi = false
+    @ObservationIgnored private var backgroundSession: URLSession?
+    @ObservationIgnored private let queueLock = NSLock()
+    @ObservationIgnored private let pathMonitor: NWPathMonitor?
+    @ObservationIgnored private let pathMonitorQueue = DispatchQueue(label: "com.yomi.downloader.network")
+    @ObservationIgnored private let customDownloadsRoot: URL?
+    @ObservationIgnored private let wifiOnlyOverride: Bool?
+    @ObservationIgnored private var hasUnmeteredNetwork = false
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var activeJobID: UUID?
 
     private override init() {
+        self.customDownloadsRoot = nil
+        self.wifiOnlyOverride = nil
+        self.pathMonitor = NWPathMonitor()
         super.init()
+
         let config = URLSessionConfiguration.background(withIdentifier: "com.yomi.downloader.session")
         config.isDiscretionary = false
         config.sessionSendsLaunchEvents = true
         self.backgroundSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
 
-        pathMonitor.pathUpdateHandler = { [weak self] path in
+        pathMonitor?.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
-            let onWiFi = path.status == .satisfied
-                && (path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
-            self.queueLock.lock()
-            let becameAvailable = onWiFi && !self.hasWiFi
-            self.hasWiFi = onWiFi
-            self.queueLock.unlock()
-
+            let unmetered = path.status == .satisfied
+                && (!path.isExpensive || path.usesInterfaceType(.wifi) || path.usesInterfaceType(.wiredEthernet))
+            let becameAvailable = self.withQueueLock {
+                let transition = unmetered && !self.hasUnmeteredNetwork
+                self.hasUnmeteredNetwork = unmetered
+                return transition
+            }
             if becameAvailable {
                 self.processNextJobIfNeeded()
             }
         }
-        pathMonitor.start(queue: pathMonitorQueue)
+        pathMonitor?.start(queue: pathMonitorQueue)
     }
 
-    /// True while the queue is intentionally waiting for a Wi-Fi connection.
-    public var isWaitingForWiFi: Bool {
+    /// Isolated initializer for deterministic unit testing without background URLSession or shared disk paths.
+    internal init(downloadsRoot: URL, wifiOnly: Bool = false, initialUnmetered: Bool = true) {
+        self.customDownloadsRoot = downloadsRoot
+        self.wifiOnlyOverride = wifiOnly
+        self.pathMonitor = nil
+        self.hasUnmeteredNetwork = initialUnmetered
+        super.init()
+    }
+
+    private func withQueueLock<T>(_ body: () -> T) -> T {
         queueLock.lock()
         defer { queueLock.unlock() }
-        return Self.wifiOnlyEnabled
-            && !hasWiFi
-            && queue.contains { $0.status == .queued }
+        return body()
+    }
+
+    private var isWifiOnlyEnabled: Bool {
+        if let override = wifiOnlyOverride { return override }
+        return (UserDefaults.standard.object(forKey: "yomi.download.wifiOnly") as? Bool) ?? true
+    }
+
+    /// True while the queue is intentionally waiting for an unmetered Wi-Fi connection.
+    public var isWaitingForWiFi: Bool {
+        withQueueLock {
+            isWifiOnlyEnabled
+                && !hasUnmeteredNetwork
+                && queue.contains { $0.status == .queued }
+        }
     }
 
     /// Re-evaluates the queue, for example immediately after the user turns off Wi-Fi-only mode.
@@ -103,23 +83,18 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
         processNextJobIfNeeded()
     }
 
-    private static var wifiOnlyEnabled: Bool {
-        (UserDefaults.standard.object(forKey: "yomi.download.wifiOnly") as? Bool) ?? true
-    }
-
     /// Enqueues chapters for background download.
     public func enqueue(manga: Manga, chapters: [Chapter], source: any SourceProtocol) {
-        queueLock.lock()
-        for chapter in chapters {
-            guard let chId = chapter.id, let mId = manga.id, !isChapterDownloaded(chapterId: chId, mangaId: mId) else {
-                continue
-            }
-            if !queue.contains(where: { $0.chapter.id == chapter.id }) {
-                queue.append(DownloadJob(manga: manga, chapter: chapter, source: source, status: .queued))
+        withQueueLock {
+            for chapter in chapters {
+                guard let chId = chapter.id, let mId = manga.id, !isChapterDownloaded(chapterId: chId, mangaId: mId) else {
+                    continue
+                }
+                if !queue.contains(where: { $0.chapter.id == chapter.id }) {
+                    queue.append(DownloadJob(manga: manga, chapter: chapter, source: source, status: .queued))
+                }
             }
         }
-        queueLock.unlock()
-
         processNextJobIfNeeded()
     }
 
@@ -131,28 +106,25 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
 
     /// Returns the file URL of the downloaded .cbz archive.
     public func getDownloadedCBZURL(chapterId: Int64, mangaId: Int64) -> URL? {
-        do {
-            let appSupport = try FileManager.default.url(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask,
-                appropriateFor: nil,
-                create: true
-            )
-            return appSupport.appendingPathComponent("Yomi/downloads/\(mangaId)/\(chapterId).cbz")
-        } catch {
-            return nil
-        }
+        downloadsRootURL()?.appendingPathComponent("\(mangaId)/\(chapterId).cbz")
     }
 
-    /// Deletes a downloaded chapter archive from disk.
+    /// Deletes a downloaded chapter archive from disk and prunes empty manga folders.
     public func deleteDownloadedChapter(chapterId: Int64, mangaId: Int64) throws {
-        if let url = getDownloadedCBZURL(chapterId: chapterId, mangaId: mangaId),
-           FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
+        guard let url = getDownloadedCBZURL(chapterId: chapterId, mangaId: mangaId),
+              FileManager.default.fileExists(atPath: url.path) else {
+            return
+        }
+        try FileManager.default.removeItem(at: url)
+
+        let parentDir = url.deletingLastPathComponent()
+        let remaining = (try? FileManager.default.contentsOfDirectory(atPath: parentDir.path)) ?? []
+        if remaining.isEmpty {
+            try? FileManager.default.removeItem(at: parentDir)
         }
     }
 
-    /// Lists every completed .cbz archive on disk, newest directory first.
+    /// Lists every completed .cbz archive on disk.
     public func listDownloadedChapterFiles() -> [DownloadedChapterFile] {
         guard let root = downloadsRootURL() else { return [] }
         let fileManager = FileManager.default
@@ -188,7 +160,6 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
         return files.sorted { $0.fileURL.path < $1.fileURL.path }
     }
 
-    /// Number of downloaded chapters per manga, used by library filters and badges.
     public func downloadedChapterCounts() -> [Int64: Int] {
         listDownloadedChapterFiles().reduce(into: [Int64: Int]()) { counts, file in
             counts[file.mangaId, default: 0] += 1
@@ -205,12 +176,14 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
 
     /// Deletes every downloaded archive. Active queue jobs are cancelled first.
     public func deleteAllDownloadedChapters() throws {
-        queueLock.lock()
-        queue.removeAll()
-        let task = activeTask
-        activeTask = nil
-        activeJobID = nil
-        queueLock.unlock()
+        let task: Task<Void, Never>? = withQueueLock {
+            queue.removeAll()
+            let current = activeTask
+            activeTask = nil
+            activeJobID = nil
+            isProcessing = false
+            return current
+        }
         task?.cancel()
 
         guard let root = downloadsRootURL(), FileManager.default.fileExists(atPath: root.path) else { return }
@@ -218,6 +191,7 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
     }
 
     private func downloadsRootURL() -> URL? {
+        if let customDownloadsRoot { return customDownloadsRoot }
         do {
             let appSupport = try FileManager.default.url(
                 for: .applicationSupportDirectory,
@@ -231,78 +205,86 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
         }
     }
 
-    /// Pauses an active or queued download job.
+    /// Pauses an active or queued download job. If active, cancels in-flight work and moves on to the next job.
     public func pause(jobId: UUID) {
-        queueLock.lock()
-        defer { queueLock.unlock() }
-        if let idx = queue.firstIndex(where: { $0.id == jobId }) {
-            queue[idx].status = .paused
+        let taskToCancel: Task<Void, Never>? = withQueueLock {
+            if let idx = queue.firstIndex(where: { $0.id == jobId }) {
+                queue[idx].status = .paused
+            }
+            if activeJobID == jobId {
+                return activeTask
+            }
+            return nil
         }
+        taskToCancel?.cancel()
+    }
+
+    /// Resumes a paused download job and resumes processing.
+    public func resume(jobId: UUID) {
+        withQueueLock {
+            if let idx = queue.firstIndex(where: { $0.id == jobId }), queue[idx].status == .paused {
+                queue[idx].status = .queued
+            }
+        }
+        processNextJobIfNeeded()
     }
 
     /// Cancels and removes a job from the queue.
     public func cancel(jobId: UUID) {
-        queueLock.lock()
-        let isActive = activeJobID == jobId
-        queue.removeAll { $0.id == jobId }
-        let task = isActive ? activeTask : nil
-        queueLock.unlock()
-
-        task?.cancel()
+        let taskToCancel: Task<Void, Never>? = withQueueLock {
+            let isActive = activeJobID == jobId
+            queue.removeAll { $0.id == jobId }
+            return isActive ? activeTask : nil
+        }
+        taskToCancel?.cancel()
     }
 
     /// Removes completed and failed jobs while keeping active work untouched.
     public func clearFinishedJobs() {
-        queueLock.lock()
-        queue.removeAll { job in
-            switch job.status {
-            case .completed, .failed:
-                return true
-            case .queued, .downloading, .paused:
-                return false
+        withQueueLock {
+            queue.removeAll { job in
+                switch job.status {
+                case .completed, .failed: return true
+                case .queued, .downloading, .paused: return false
+                }
             }
         }
-        queueLock.unlock()
     }
 
-    /// Requeues a failed download. Existing partial archives are overwritten on completion.
+    /// Requeues a failed or paused download. Existing partial archives are overwritten on completion.
     public func retry(jobId: UUID) {
-        queueLock.lock()
-        if let index = queue.firstIndex(where: { $0.id == jobId }) {
-            queue[index].status = .queued
+        withQueueLock {
+            if let index = queue.firstIndex(where: { $0.id == jobId }) {
+                queue[index].status = .queued
+            }
         }
-        queueLock.unlock()
         processNextJobIfNeeded()
     }
 
     // MARK: - Queue Processing
 
     private func processNextJobIfNeeded() {
-        queueLock.lock()
-        guard !isProcessing else {
-            queueLock.unlock()
-            return
+        let shouldEndActivity: Bool = withQueueLock {
+            guard !isProcessing else { return false }
+            if isWifiOnlyEnabled && !hasUnmeteredNetwork { return false }
+
+            guard let nextIndex = queue.firstIndex(where: { $0.status == .queued }) else {
+                return true
+            }
+
+            isProcessing = true
+            let currentJob = queue[nextIndex]
+            queue[nextIndex].status = .downloading(progress: 0, current: 0, total: 0)
+            activeJobID = currentJob.id
+            activeTask = Task {
+                await self.executeDownload(job: currentJob)
+            }
+            return false
         }
 
-        if Self.wifiOnlyEnabled && !hasWiFi {
-            queueLock.unlock()
-            return
-        }
-
-        guard let nextIndex = queue.firstIndex(where: { $0.status == .queued }) else {
-            queueLock.unlock()
+        if shouldEndActivity {
             DownloadActivityController.shared.endActivity()
-            return
         }
-
-        self.isProcessing = true
-        let currentJob = queue[nextIndex]
-        queue[nextIndex].status = .downloading(progress: 0, current: 0, total: 0)
-        activeJobID = currentJob.id
-        activeTask = Task {
-            await executeDownload(job: currentJob)
-        }
-        queueLock.unlock()
     }
 
     private func executeDownload(job: DownloadJob) async {
@@ -322,9 +304,6 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
             let dirURL = targetURL.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: dirURL, withIntermediateDirectories: true)
 
-            // Write to a staging archive and publish only after the last page and ComicInfo.xml
-            // are on disk. This avoids both a chapter-sized `[Data]` buffer and half-written
-            // archives being treated as completed downloads.
             let partURL = targetURL.appendingPathExtension("part")
             stagingURL = partURL
             let writer = try CBZWriter(destinationURL: partURL, manga: job.manga, chapter: job.chapter)
@@ -333,12 +312,12 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
                 mangaTitle: job.manga.title,
                 chapterName: job.chapter.name,
                 totalPages: total,
-                remainingCount: queue.filter { $0.status == .queued }.count
+                remainingCount: remainingQueuedCount()
             )
 
             for (index, page) in pages.enumerated() {
                 try Task.checkCancellation()
-                let data = try await job.source.getImageData(page: page)
+                let data = try await fetchPageDataWithRetry(source: job.source, page: page)
                 try Task.checkCancellation()
                 try writer.appendImageData(data)
 
@@ -350,7 +329,7 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
                     chapterName: job.chapter.name,
                     downloadedPages: index + 1,
                     totalPages: total,
-                    remainingCount: queue.filter { $0.status == .queued }.count
+                    remainingCount: remainingQueuedCount()
                 )
             }
 
@@ -366,38 +345,80 @@ public final class DownloadManager: NSObject, URLSessionDownloadDelegate, @unche
 
             updateJobStatus(jobId: job.id, status: .completed(path: targetURL.path))
         } catch {
-            if let stagingURL,
-               FileManager.default.fileExists(atPath: stagingURL.path) {
+            if let stagingURL, FileManager.default.fileExists(atPath: stagingURL.path) {
                 try? FileManager.default.removeItem(at: stagingURL)
             }
-            if !Task.isCancelled {
+            if !Task.isCancelled && !isJobPaused(jobId: job.id) {
                 updateJobStatus(jobId: job.id, status: .failed(error: error.localizedDescription))
             }
         }
 
-        queueLock.lock()
-        self.isProcessing = false
-        if activeJobID == job.id {
-            activeJobID = nil
-            activeTask = nil
-        }
-        queueLock.unlock()
-
+        completeActiveJob(jobId: job.id)
         processNextJobIfNeeded()
     }
 
+    private func fetchPageDataWithRetry(source: any SourceProtocol, page: ReaderPage) async throws -> Data {
+        let retryDelaysNs: [UInt64] = [400_000_000, 1_000_000_000]
+        var lastError: Error = YomiError.networkError("Empty image response for page \(page.index + 1)")
+
+        for attempt in 0...retryDelaysNs.count {
+            try Task.checkCancellation()
+            do {
+                let data = try await source.getImageData(page: page)
+                if !data.isEmpty {
+                    return data
+                }
+                lastError = YomiError.networkError("Empty image response for page \(page.index + 1)")
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                lastError = error
+            }
+            if attempt < retryDelaysNs.count {
+                try await Task.sleep(nanoseconds: retryDelaysNs[attempt])
+            }
+        }
+        throw lastError
+    }
+
+    private func remainingQueuedCount() -> Int {
+        withQueueLock {
+            queue.filter { $0.status == .queued }.count
+        }
+    }
+
+    private func isJobPaused(jobId: UUID) -> Bool {
+        withQueueLock {
+            queue.first(where: { $0.id == jobId })?.status == .paused
+        }
+    }
+
+    private func completeActiveJob(jobId: UUID) {
+        withQueueLock {
+            isProcessing = false
+            if activeJobID == jobId {
+                activeJobID = nil
+                activeTask = nil
+            }
+        }
+    }
+
     private func updateJobStatus(jobId: UUID, status: DownloadStatus) {
-        queueLock.lock()
-        defer { queueLock.unlock() }
-        if let idx = queue.firstIndex(where: { $0.id == jobId }) {
-            queue[idx].status = status
+        withQueueLock {
+            if let idx = queue.firstIndex(where: { $0.id == jobId }) {
+                // Never overwrite an intentional pause with an in-flight progress tick.
+                if queue[idx].status == .paused, case .downloading = status {
+                    return
+                }
+                queue[idx].status = status
+            }
         }
     }
 
     // MARK: - URLSessionDownloadDelegate
 
     public func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        // Handled through synchronous page fetches or background task callbacks
+        // Handled through page fetch pipeline and incremental CBZ writer
     }
 
     public func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {

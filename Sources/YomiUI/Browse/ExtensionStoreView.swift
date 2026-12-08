@@ -3,11 +3,14 @@ import YomiCore
 import YomiDatabase
 import YomiExtensions
 
-/// Sleek, minimalist, high-performance extension store with virtualization and 120 FPS pagination.
+/// Sleek, minimalist, high-performance extension store with cached filtering and 120 FPS pagination.
 public struct ExtensionStoreView: View {
     @State private var repos: [ExtensionRepo] = []
     @State private var availablePackages: [RemoteExtensionPackage] = []
     @State private var cachedGroups: [ExtensionCatalogGroup] = []
+    @State private var availableLanguages: [String] = ["all"]
+    @State private var filteredGroups: [ExtensionCatalogGroup] = []
+    @State private var updateGroups: [ExtensionCatalogGroup] = []
     @State private var installedSourceIds: Set<Int64> = []
     @State private var installedVersions: [Int64: String] = [:]
 
@@ -22,6 +25,7 @@ public struct ExtensionStoreView: View {
     @State private var errorMessage: String?
     @State private var isShowingRepositories: Bool = false
     @State private var isShowingInstalledSources: Bool = false
+    @State private var filterDebounceTask: Task<Void, Never>?
 
     @State private var extensionManager = ExtensionManager.shared
     private let repoRepo = ExtensionRepoRepository()
@@ -32,66 +36,18 @@ public struct ExtensionStoreView: View {
         self.embedded = embedded
     }
 
-    private var languages: [String] {
-        let values = Set(availablePackages.map { $0.lang.lowercased() })
-        return ["all"] + values.sorted()
+    private var showsDedicatedUpdateSection: Bool {
+        storeFilter == .all && !updateGroups.isEmpty && searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var filteredGroups: [ExtensionCatalogGroup] {
-        var result = cachedGroups
-        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !query.isEmpty {
-            result = result.filter { group in
-                group.name.localizedCaseInsensitiveContains(query)
-                    || group.packageKey.localizedCaseInsensitiveContains(query)
-                    || group.variants.contains {
-                        $0.baseUrl.localizedCaseInsensitiveContains(query)
-                            || $0.lang.localizedCaseInsensitiveContains(query)
-                    }
-            }
-        }
-
-        if languageFilter != "all" {
-            result = result.filter { group in
-                group.variants.contains { $0.lang.lowercased() == languageFilter.lowercased() }
-            }
-        }
-
-        switch storeFilter {
-        case .all:
-            break
-        case .installed:
-            result = result.filter { group in
-                group.variants.contains { installedSourceIds.contains($0.id) }
-            }
-        case .updates:
-            result = result.filter { group in
-                group.variants.contains { variant in
-                    if let cur = installedVersions[variant.id] {
-                        return cur != variant.version
-                    }
-                    return false
-                }
-            }
-        case .nsfw:
-            result = result.filter(\.isNsfw)
-        }
-        return result
+    private var mainListGroups: [ExtensionCatalogGroup] {
+        guard showsDedicatedUpdateSection else { return filteredGroups }
+        let updateIds = Set(updateGroups.map(\.id))
+        return filteredGroups.filter { !updateIds.contains($0.id) }
     }
 
     private var displayedGroups: [ExtensionCatalogGroup] {
-        Array(filteredGroups.prefix(displayLimit))
-    }
-
-    private var updateGroups: [ExtensionCatalogGroup] {
-        cachedGroups.filter { group in
-            group.variants.contains { variant in
-                if let cur = installedVersions[variant.id] {
-                    return cur != variant.version
-                }
-                return false
-            }
-        }
+        Array(mainListGroups.prefix(displayLimit))
     }
 
     public var body: some View {
@@ -112,23 +68,24 @@ public struct ExtensionStoreView: View {
                 } else if filteredGroups.isEmpty {
                     emptyState
                 } else {
-                    if (storeFilter == .all || storeFilter == .updates) && !updateGroups.isEmpty && searchQuery.isEmpty {
+                    if showsDedicatedUpdateSection {
                         YomiSectionHeader("Updates Available", subtitle: "\(updateGroups.count) pending")
                         ForEach(updateGroups) { group in
                             makeRow(for: group)
+                                .id("update-\(group.id)")
                         }
                     }
 
                     YomiSectionHeader(
                         storeFilter == .installed ? "Installed Extensions" : "Available Extensions",
-                        subtitle: "\(filteredGroups.count) package\(filteredGroups.count == 1 ? "" : "s")"
+                        subtitle: "\(mainListGroups.count) package\(mainListGroups.count == 1 ? "" : "s")"
                     )
 
                     ForEach(displayedGroups) { group in
                         makeRow(for: group)
                     }
 
-                    if displayedGroups.count < filteredGroups.count {
+                    if displayedGroups.count < mainListGroups.count {
                         HStack {
                             Spacer()
                             ProgressView()
@@ -148,6 +105,7 @@ public struct ExtensionStoreView: View {
             .padding(.bottom, 32)
         }
         .scrollIndicators(.hidden)
+        .refreshable { await loadStore(forceRefresh: true) }
         .background(YomiBackground(showsGlow: false))
         .navigationTitle(embedded ? "" : "Extensions")
         #if os(iOS)
@@ -163,20 +121,36 @@ public struct ExtensionStoreView: View {
             SourceManagementSheet {
                 extensionManager.reloadInstalledSources()
                 refreshInstalledCache()
+                recomputeFilteredCatalog()
             }
         }
         .task {
             refreshInstalledCache()
             await loadStore()
         }
-        .onChange(of: searchQuery) { _, _ in
+        .onDisappear {
+            filterDebounceTask?.cancel()
+        }
+        .onChange(of: searchQuery) { _, newValue in
+            filterDebounceTask?.cancel()
             displayLimit = 60
+            if newValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                recomputeFilteredCatalog()
+            } else {
+                filterDebounceTask = Task {
+                    try? await Task.sleep(nanoseconds: 140_000_000)
+                    guard !Task.isCancelled else { return }
+                    recomputeFilteredCatalog()
+                }
+            }
         }
         .onChange(of: languageFilter) { _, _ in
             displayLimit = 60
+            recomputeFilteredCatalog()
         }
         .onChange(of: storeFilter) { _, _ in
             displayLimit = 60
+            recomputeFilteredCatalog()
         }
     }
 
@@ -198,6 +172,7 @@ public struct ExtensionStoreView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Manage repositories")
 
             Button {
                 Task { await loadStore(forceRefresh: true) }
@@ -222,6 +197,7 @@ public struct ExtensionStoreView: View {
             }
             .buttonStyle(.plain)
             .disabled(isRefreshing)
+            .accessibilityLabel("Refresh extension catalog")
         }
     }
 
@@ -229,7 +205,7 @@ public struct ExtensionStoreView: View {
         HStack(spacing: 8) {
             Menu {
                 Button("All languages") { languageFilter = "all" }
-                ForEach(languages.filter { $0 != "all" }, id: \.self) { language in
+                ForEach(availableLanguages.filter { $0 != "all" }, id: \.self) { language in
                     Button(language.uppercased()) { languageFilter = language }
                 }
             } label: {
@@ -290,20 +266,21 @@ public struct ExtensionStoreView: View {
     }
 
     private var emptyState: some View {
-        YomiEmptyState(
+        let hasActiveQueryOrFilter = !searchQuery.isEmpty || languageFilter != "all" || storeFilter != .all
+        return YomiEmptyState(
             icon: "puzzlepiece.extension",
             title: "No Extensions Found",
-            message: searchQuery.isEmpty
-                ? "Add a repository index URL or tap refresh to load sources."
-                : "No extension matches '\(searchQuery)'. Try another search term.",
-            actionTitle: searchQuery.isEmpty ? "Manage Repositories" : "Clear Search"
+            message: hasActiveQueryOrFilter
+                ? "No extension matches your current search or filters."
+                : "Add a repository index URL or pull down to refresh sources.",
+            actionTitle: hasActiveQueryOrFilter ? "Clear Filters" : "Manage Repositories"
         ) {
-            if searchQuery.isEmpty {
-                isShowingRepositories = true
-            } else {
+            if hasActiveQueryOrFilter {
                 searchQuery = ""
                 languageFilter = "all"
                 storeFilter = .all
+            } else {
+                isShowingRepositories = true
             }
         }
         .padding(.top, 24)
@@ -317,7 +294,15 @@ public struct ExtensionStoreView: View {
                 .font(YomiFont.caption)
                 .foregroundStyle(YomiTheme.textSecondary)
                 .lineLimit(2)
-            Spacer(minLength: 0)
+            Spacer(minLength: 4)
+            Button {
+                errorMessage = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(YomiTheme.textTertiary)
+            }
+            .buttonStyle(.plain)
         }
         .padding(10)
         .background(YomiTheme.warning.opacity(0.12))
@@ -334,6 +319,53 @@ public struct ExtensionStoreView: View {
             versions[s.manifest.id] = s.manifest.version
         }
         installedVersions = versions
+    }
+
+    private func recomputeFilteredCatalog() {
+        var result = cachedGroups
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !query.isEmpty {
+            result = result.filter { group in
+                group.name.localizedCaseInsensitiveContains(query)
+                    || group.packageKey.localizedCaseInsensitiveContains(query)
+                    || group.variants.contains {
+                        $0.baseUrl.localizedCaseInsensitiveContains(query)
+                            || $0.lang.localizedCaseInsensitiveContains(query)
+                    }
+            }
+        }
+
+        if languageFilter != "all" {
+            let targetLang = languageFilter.lowercased()
+            result = result.filter { group in
+                group.variants.contains { $0.lang.lowercased() == targetLang }
+            }
+        }
+
+        switch storeFilter {
+        case .all: break
+        case .installed:
+            result = result.filter { group in
+                group.variants.contains { installedSourceIds.contains($0.id) }
+            }
+        case .updates:
+            result = result.filter { group in
+                group.variants.contains { variant in
+                    if let cur = installedVersions[variant.id] { return cur != variant.version }
+                    return false
+                }
+            }
+        case .nsfw:
+            result = result.filter(\.isNsfw)
+        }
+
+        filteredGroups = result
+        updateGroups = cachedGroups.filter { group in
+            group.variants.contains { variant in
+                if let cur = installedVersions[variant.id] { return cur != variant.version }
+                return false
+            }
+        }
     }
 
     private func selectedVariant(for group: ExtensionCatalogGroup) -> RemoteExtensionPackage? {
@@ -386,12 +418,14 @@ public struct ExtensionStoreView: View {
             let packages = Array(collected.values)
             availablePackages = packages
             cachedGroups = ExtensionCatalog.group(packages)
+            availableLanguages = ["all"] + Set(packages.map { $0.lang.lowercased() }).sorted()
             refreshInstalledCache()
+            recomputeFilteredCatalog()
 
             if packages.isEmpty && !repos.isEmpty {
                 errorMessage = "Could not reach repository servers. Check network connection."
             } else if failures > 0 {
-                errorMessage = "\(failures) repository could not be loaded."
+                errorMessage = "\(failures) \(failures == 1 ? "repository" : "repositories") could not be loaded."
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -410,6 +444,7 @@ public struct ExtensionStoreView: View {
                 _ = try await repoManager.installExtension(package: package)
                 extensionManager.reloadInstalledSources()
                 refreshInstalledCache()
+                recomputeFilteredCatalog()
             } catch {
                 errorMessage = "Install failed: \(error.localizedDescription)"
             }

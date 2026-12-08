@@ -6,7 +6,7 @@ import YomiCore
 public final class MangaPillSource: SourceProtocol, Sendable {
     public static let sourceId: Int64 = 10002
     private let baseUrl = "https://mangapill.com"
-    private let userAgent = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    private let referer = "https://mangapill.com/"
 
     public var manifest: SourceManifest {
         SourceManifest(
@@ -15,7 +15,7 @@ public final class MangaPillSource: SourceProtocol, Sendable {
             lang: "en",
             baseUrl: baseUrl,
             iconUrl: "\(baseUrl)/favicon.ico",
-            version: "1.1.0",
+            version: "1.2.0",
             isConfigurable: true,
             supportsLatest: true,
             isNsfw: false
@@ -55,8 +55,10 @@ public final class MangaPillSource: SourceProtocol, Sendable {
 
     private func makeRequest(url: URL) -> URLRequest {
         var request = URLRequest(url: url)
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
-        request.setValue(baseUrl, forHTTPHeaderField: "Referer")
+        request.setValue(NetworkBridge.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        request.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.timeoutInterval = 20
         return request
     }
@@ -65,14 +67,18 @@ public final class MangaPillSource: SourceProtocol, Sendable {
 
     public func getPopularManga(page: Int) async throws -> MangaPageResult {
         let p = max(1, page)
-        let urlString = "\(baseUrl)/mangas/new?page=\(p)"
-        return try await fetchMangaListing(from: urlString)
+        // `/search?type=manga&page=N` serves ranked mainstream titles with real pagination
+        // (unlike `/mangas/new`, which ignores the page parameter and repeats identical items).
+        let urlString = "\(baseUrl)/search?type=manga&page=\(p)"
+        return try await fetchMangaListing(from: urlString, currentPage: p, paginated: true)
     }
 
     public func getLatestUpdates(page: Int) async throws -> MangaPageResult {
-        let p = max(1, page)
-        let urlString = "\(baseUrl)/mangas/new?page=\(p)"
-        return try await fetchMangaListing(from: urlString)
+        guard page <= 1 else {
+            return MangaPageResult(mangas: [], hasNextPage: false)
+        }
+        let urlString = "\(baseUrl)/chapters"
+        return try await fetchMangaListing(from: urlString, currentPage: 1, paginated: false)
     }
 
     public func searchManga(query: String, filters: [Filter], page: Int) async throws -> MangaPageResult {
@@ -91,12 +97,12 @@ public final class MangaPillSource: SourceProtocol, Sendable {
                 guard selectedIndex > 0 && selectedIndex < values.count else { continue }
                 let val = values[selectedIndex]
                 if id == "type" {
-                    let paramVal: String
-                    if val.contains("Manhwa") { paramVal = "manhua" }
-                    else { paramVal = val.lowercased().replacingOccurrences(of: " ", with: "-") }
+                    let paramVal = val.contains("Manhwa")
+                        ? "manhua"
+                        : val.lowercased().replacingOccurrences(of: " ", with: "-")
                     queryItems.append("type=\(paramVal)")
                 } else if id == "status" {
-                    let paramVal = val.lowercased()
+                    let paramVal = val.lowercased().addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? val.lowercased()
                     queryItems.append("status=\(paramVal)")
                 } else if id == "genre" {
                     let paramVal = val.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? val
@@ -107,13 +113,12 @@ public final class MangaPillSource: SourceProtocol, Sendable {
             }
         }
 
-        // If neither search query nor filters are specified, browse latest/popular
         if trimmed.isEmpty && queryItems.count == 1 {
             return try await getPopularManga(page: p)
         }
         let queryString = queryItems.joined(separator: "&")
         let urlString = "\(baseUrl)/search?\(queryString)"
-        return try await fetchMangaListing(from: urlString)
+        return try await fetchMangaListing(from: urlString, currentPage: p, paginated: true)
     }
 
     // MARK: - Manga Details & Chapters
@@ -129,29 +134,63 @@ public final class MangaPillSource: SourceProtocol, Sendable {
         }
 
         guard let html = String(data: data, encoding: .utf8) else { return manga }
-        let doc = try SwiftSoup.parse(html)
+        return try parseMangaDetails(html: html, existing: manga)
+    }
 
+    func parseMangaDetails(html: String, existing manga: Manga) throws -> Manga {
+        let doc = try SwiftSoup.parse(html)
         var updated = manga
-        let titleEl = try doc.select("h1").first()
-        if let title = try titleEl?.text(), !title.isEmpty {
+
+        if let title = try doc.select("h1").first()?.text().trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
             updated.title = title
         }
 
         if let descEl = try doc.select("p.text--secondary, p.description, .description").first() {
             let desc = try descEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
-            if !desc.isEmpty && !desc.contains("Chapter not found") { updated.description = desc }
+            if !desc.isEmpty && !desc.contains("Chapter not found") {
+                updated.description = desc
+            }
         }
 
-        if let coverEl = try doc.select("figure img, .detail--cover img, img").first() {
+        if let coverEl = try doc.select("figure img, .detail--cover img, img[data-src]").first() {
             let thumb = try coverEl.attr("data-src")
             let fallbackThumb = try coverEl.attr("src")
             let coverUrl = !thumb.isEmpty ? thumb : fallbackThumb
-            if let normalized = normalizeImageUrl(coverUrl) { updated.thumbnailUrl = normalized }
+            if let normalized = normalizeImageUrl(coverUrl) {
+                updated.thumbnailUrl = normalized
+            }
         }
 
-        let genreEls = try doc.select("a[href*='/genre/'], .genres a").array()
-        let genres = genreEls.compactMap { try? $0.text().trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-        if !genres.isEmpty { updated.genres = genres }
+        // Live MangaPill uses `/search?genre=...`; keep legacy `/genre/` selector as fallback.
+        let genreEls = try doc.select("a[href*='/search?genre='], a[href*='/genre/'], .genres a").array()
+        var uniqueGenres: [String] = []
+        for el in genreEls {
+            let text = (try? el.text().trimmingCharacters(in: .whitespacesAndNewlines)) ?? ""
+            if !text.isEmpty && !uniqueGenres.contains(text) {
+                uniqueGenres.append(text)
+            }
+        }
+        if !uniqueGenres.isEmpty {
+            updated.genres = uniqueGenres
+        }
+
+        // Parse Status label block (`<label class="text-secondary">Status</label><div>publishing</div>`)
+        for label in try doc.select("label").array() {
+            let labelText = (try? label.text().trimmingCharacters(in: .whitespacesAndNewlines).lowercased()) ?? ""
+            if labelText == "status", let valueText = try? label.nextElementSibling()?.text().lowercased() {
+                if valueText.contains("publish") || valueText.contains("ongoing") {
+                    updated.status = .ongoing
+                } else if valueText.contains("finish") || valueText.contains("complet") {
+                    updated.status = .completed
+                } else if valueText.contains("hiatus") {
+                    updated.status = .onHiatus
+                } else if valueText.contains("discontinu") || valueText.contains("cancel") {
+                    updated.status = .cancelled
+                }
+                break
+            }
+        }
 
         return updated
     }
@@ -167,39 +206,43 @@ public final class MangaPillSource: SourceProtocol, Sendable {
         }
 
         guard let html = String(data: data, encoding: .utf8) else { return [] }
+        return try parseChapterList(html: html, mangaId: manga.id ?? 0)
+    }
+
+    func parseChapterList(html: String, mangaId: Int64) throws -> [Chapter] {
         let doc = try SwiftSoup.parse(html)
         let links = try doc.select("a[href*='/chapters/']").array()
 
         var chapters: [Chapter] = []
+        var seen = Set<String>()
         for (idx, link) in links.enumerated() {
-            let href = try link.attr("href")
-            guard !href.isEmpty else { continue }
+            let href = try link.attr("href").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !href.isEmpty, !seen.contains(href) else { continue }
+            seen.insert(href)
+
             let name = try link.text().trimmingCharacters(in: .whitespacesAndNewlines)
             let displayName = name.isEmpty ? "Chapter \(links.count - idx)" : name
 
-            // Extract chapter number from title or URL
             var chNum: Float = Float(links.count - idx)
             let lower = displayName.lowercased()
             if let range = lower.range(of: "chapter\\s+([0-9]+(?:\\.[0-9]+)?)", options: .regularExpression) {
-                let match = String(lower[range])
-                let digits = match.components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted).joined()
-                if let parsed = Float(digits) {
-                    chNum = parsed
-                }
+                let digits = String(lower[range]).components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted).joined()
+                if let parsed = Float(digits) { chNum = parsed }
+            } else if let range = href.lowercased().range(of: "chapter-([0-9]+(?:\\.[0-9]+)?)", options: .regularExpression) {
+                let digits = String(href[range]).components(separatedBy: CharacterSet(charactersIn: "0123456789.").inverted).joined()
+                if let parsed = Float(digits) { chNum = parsed }
             }
 
-            let chapter = Chapter(
-                mangaId: manga.id ?? 0,
+            chapters.append(Chapter(
+                mangaId: mangaId,
                 url: href,
                 name: displayName,
                 chapterNumber: chNum,
-                sourceOrder: idx,
+                sourceOrder: chapters.count,
                 dateFetch: Date(),
                 dateUpload: Date()
-            )
-            chapters.append(chapter)
+            ))
         }
-
         return chapters
     }
 
@@ -218,19 +261,18 @@ public final class MangaPillSource: SourceProtocol, Sendable {
         let imgEls = try doc.select("img.js-page, #reader-area img").array()
 
         var pages: [ReaderPage] = []
-        for (idx, img) in imgEls.enumerated() {
+        for img in imgEls {
             let dataSrc = try img.attr("data-src")
             let src = try img.attr("src")
             let imgUrl = !dataSrc.isEmpty ? dataSrc : src
             guard !imgUrl.isEmpty, imgUrl.hasPrefix("http") else { continue }
 
-            let page = ReaderPage(
-                index: idx,
+            pages.append(ReaderPage(
+                index: pages.count,
                 url: imgUrl,
                 imageUrl: imgUrl,
-                headers: ["Referer": baseUrl, "User-Agent": userAgent]
-            )
-            pages.append(page)
+                headers: ["Referer": referer, "User-Agent": NetworkBridge.defaultUserAgent]
+            ))
         }
 
         return pages
@@ -243,8 +285,10 @@ public final class MangaPillSource: SourceProtocol, Sendable {
         }
 
         var request = URLRequest(url: url)
-        request.setValue(baseUrl, forHTTPHeaderField: "Referer")
-        request.setValue(userAgent, forHTTPHeaderField: "User-Agent")
+        request.timeoutInterval = 25
+        request.setValue(referer, forHTTPHeaderField: "Referer")
+        request.setValue(NetworkBridge.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue("image/avif,image/webp,image/apng,image/*,*/*;q=0.8", forHTTPHeaderField: "Accept")
         for (k, v) in page.headers {
             request.setValue(v, forHTTPHeaderField: k)
         }
@@ -253,12 +297,15 @@ public final class MangaPillSource: SourceProtocol, Sendable {
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
             throw YomiError.httpError(statusCode: http.statusCode, body: nil)
         }
+        guard !data.isEmpty else {
+            throw YomiError.networkError("Empty image response from MangaPill")
+        }
         return data
     }
 
     // MARK: - HTML Scraper Helpers
 
-    private func fetchMangaListing(from urlString: String) async throws -> MangaPageResult {
+    private func fetchMangaListing(from urlString: String, currentPage: Int, paginated: Bool) async throws -> MangaPageResult {
         guard let url = URL(string: urlString) else {
             throw YomiError.networkError("Invalid listing URL: \(urlString)")
         }
@@ -272,7 +319,10 @@ public final class MangaPillSource: SourceProtocol, Sendable {
         guard let html = String(data: data, encoding: .utf8) else {
             return MangaPageResult(mangas: [], hasNextPage: false)
         }
+        return try parseMangaListing(html: html, currentPage: currentPage, paginated: paginated)
+    }
 
+    func parseMangaListing(html: String, currentPage: Int, paginated: Bool) throws -> MangaPageResult {
         let doc = try SwiftSoup.parse(html)
         let cards = try doc.select(".grid > div, div.grid > div, div:has(> a[href*='/manga/'])").array()
 
@@ -285,41 +335,35 @@ public final class MangaPillSource: SourceProtocol, Sendable {
             guard !href.isEmpty, !seenUrls.contains(href) else { continue }
             seenUrls.insert(href)
 
-            // Extract title from .font-black, .line-clamp-2, or image alt attribute
             var title = try card.select(".font-black, .line-clamp-2, h3").first()?.text() ?? ""
             if title.isEmpty {
                 title = try card.select("img").first()?.attr("alt") ?? ""
             }
             if title.isEmpty {
-                title = try card.text().trimmingCharacters(in: .whitespacesAndNewlines)
+                title = try linkEl.text().trimmingCharacters(in: .whitespacesAndNewlines)
             }
             guard !title.isEmpty else { continue }
 
-            // Thumbnail extraction
             let imgEl = try card.select("img").first()
             let thumb = try imgEl?.attr("data-src") ?? ""
             let fallbackThumb = try imgEl?.attr("src") ?? ""
             let effectiveThumb = !thumb.isEmpty ? thumb : fallbackThumb
             let normalizedThumb = normalizeImageUrl(effectiveThumb)
 
-            // Status heuristic
             let cardText = try card.text().lowercased()
             let status: MangaStatus = (cardText.contains("completed") || cardText.contains("finished")) ? .completed : .ongoing
 
-            let manga = Manga(
+            mangas.append(Manga(
                 sourceId: Self.sourceId,
                 url: href,
                 title: title,
                 status: status,
                 thumbnailUrl: normalizedThumb
-            )
-            mangas.append(manga)
+            ))
         }
 
-        // Fallback to deduplicated links if grid selector didn't match
         if mangas.isEmpty {
-            let links = try doc.select("a[href*='/manga/']").array()
-            for link in links {
+            for link in try doc.select("a[href*='/manga/']").array() {
                 let href = try link.attr("href")
                 guard !href.isEmpty, !seenUrls.contains(href) else { continue }
                 let title = try link.select(".font-black").first()?.text() ?? link.text().trimmingCharacters(in: .whitespacesAndNewlines)
@@ -328,20 +372,24 @@ public final class MangaPillSource: SourceProtocol, Sendable {
 
                 let imgEl = try link.select("img").first()
                 let thumb = try imgEl?.attr("data-src") ?? imgEl?.attr("src") ?? ""
-                let normalizedThumb = normalizeImageUrl(thumb)
-
-                let manga = Manga(
+                mangas.append(Manga(
                     sourceId: Self.sourceId,
                     url: href,
                     title: title,
                     status: .ongoing,
-                    thumbnailUrl: normalizedThumb
-                )
-                mangas.append(manga)
+                    thumbnailUrl: normalizeImageUrl(thumb)
+                ))
             }
         }
 
-        let hasNext = mangas.count >= 20
+        let hasNext: Bool
+        if !paginated {
+            hasNext = false
+        } else {
+            let nextPageSelector = "a[href*='page=\(currentPage + 1)']"
+            let hasExplicitNext = (try? !doc.select(nextPageSelector).isEmpty()) ?? false
+            hasNext = hasExplicitNext || mangas.count >= 50
+        }
         return MangaPageResult(mangas: mangas, hasNextPage: hasNext)
     }
 

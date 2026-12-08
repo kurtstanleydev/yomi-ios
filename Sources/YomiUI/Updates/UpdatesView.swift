@@ -8,6 +8,7 @@ import YomiExtensions
 public struct UpdatesView: View {
     @State private var updates: [ChapterUpdateItem] = []
     @State private var isLoading: Bool = false
+    @State private var hasLoadedOnce: Bool = false
     @State private var isRefreshing: Bool = false
     @State private var refreshCompleted: Int = 0
     @State private var refreshTotal: Int = 0
@@ -18,11 +19,11 @@ public struct UpdatesView: View {
     @State private var readerRequest: ReaderRequest?
     @State private var detailManga: Manga?
     @State private var downloadToRemove: ChapterUpdateItem?
+    @State private var downloadManager = DownloadManager.shared
 
     private let chapterRepo = ChapterRepository()
     private let mangaRepo = MangaRepository()
     private let extensionManager = ExtensionManager.shared
-    private let downloadManager = DownloadManager.shared
     private let privacyManager = PrivacyManager.shared
 
     public init() {}
@@ -51,13 +52,14 @@ public struct UpdatesView: View {
         var week: [ChapterUpdateItem] = []
         var older: [ChapterUpdateItem] = []
 
+        let now = Date()
         for item in filteredUpdates {
             let date = item.dateUpload > Date(timeIntervalSince1970: 86_400) ? item.dateUpload : item.dateFetch
-            if calendar.isDateInToday(date) {
+            if calendar.isDateInToday(date) || date > now {
                 today.append(item)
             } else if calendar.isDateInYesterday(date) {
                 yesterday.append(item)
-            } else if let days = calendar.dateComponents([.day], from: date, to: Date()).day, days <= 7 {
+            } else if let days = calendar.dateComponents([.day], from: date, to: now).day, (0...7).contains(days) {
                 week.append(item)
             } else {
                 older.append(item)
@@ -88,6 +90,10 @@ public struct UpdatesView: View {
                         LazyVStack(alignment: .leading, spacing: 16) {
                             if privacyManager.isIncognitoMode {
                                 incognitoNotice
+                            }
+
+                            if !isRefreshing && refreshFailures > 0 {
+                                refreshFailureNotice
                             }
 
                             if isLoading && updates.isEmpty {
@@ -175,7 +181,20 @@ public struct UpdatesView: View {
             } message: {
                 Text("The chapter stays available from its source.")
             }
-            .task { await loadUpdates() }
+            .task {
+                await loadUpdates(showsSpinner: !hasLoadedOnce)
+                hasLoadedOnce = true
+            }
+            .onAppear {
+                if hasLoadedOnce {
+                    Task { await loadUpdates(showsSpinner: false) }
+                }
+            }
+            .onChange(of: downloadManager.isProcessing) { _, processing in
+                if !processing {
+                    downloadedIDs = downloadManager.downloadedChapterIDs()
+                }
+            }
         }
     }
 
@@ -209,6 +228,30 @@ public struct UpdatesView: View {
         .overlay(alignment: .bottom) {
             Rectangle().fill(YomiTheme.border).frame(height: 0.5)
         }
+    }
+
+    private var refreshFailureNotice: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(YomiTheme.warning)
+            Text("\(refreshFailures) \(refreshFailures == 1 ? "title" : "titles") could not be checked.")
+                .font(YomiFont.caption)
+                .foregroundStyle(YomiTheme.textSecondary)
+            Spacer()
+            Button {
+                refreshFailures = 0
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .bold))
+                    .foregroundStyle(YomiTheme.textTertiary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(YomiTheme.warning.opacity(0.10))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var incognitoNotice: some View {
@@ -277,8 +320,8 @@ public struct UpdatesView: View {
 
     // MARK: - Actions
 
-    private func loadUpdates() async {
-        isLoading = true
+    private func loadUpdates(showsSpinner: Bool = true) async {
+        if showsSpinner { isLoading = true }
         updates = (try? await chapterRepo.getRecentUpdates(limit: 250)) ?? []
         downloadedIDs = downloadManager.downloadedChapterIDs()
         isLoading = false
@@ -407,8 +450,6 @@ public struct UpdatesView: View {
     private func relativeDate(_ item: ChapterUpdateItem) -> String {
         let date = item.dateUpload > Date(timeIntervalSince1970: 86_400) ? item.dateUpload : item.dateFetch
         guard date > Date(timeIntervalSince1970: 86_400) else { return "Recently" }
-        let formatter = RelativeDateTimeFormatter()
-        formatter.unitsStyle = .abbreviated
-        return formatter.localizedString(for: date, relativeTo: Date())
+        return YomiFormatters.relativeDate(from: date)
     }
 }

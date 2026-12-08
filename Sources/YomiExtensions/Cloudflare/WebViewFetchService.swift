@@ -7,14 +7,8 @@ import WebKit
 /// Cloudflare challenge.
 ///
 /// `URLSession` can carry `cf_clearance` cookies, but Cloudflare also fingerprints the TLS and
-/// HTTP/2 stack that obtained them. On several manga hosts the clearance is valid only inside
-/// WebKit, so URLSession keeps receiving `403 cf-mitigated: challenge`. This service replays a
-/// request with the page's own `fetch` implementation in a hidden WKWebView sharing the solver's
-/// cookie store, which makes the transport match the browser that solved the challenge.
-///
-/// Requests are processed one at a time because WKWebView navigation and JavaScript evaluation
-/// are stateful. Extension calls originate on background JSC queues, so a synchronous bridge is
-/// exposed for NetworkBridge; main-thread callers should use the async `enqueue` API.
+/// HTTP/2 stack that obtained them. This service replays requests inside a hidden `WKWebView`
+/// sharing the solver's cookie store so the transport matches the browser that solved the challenge.
 public final class WebViewFetchService: NSObject, WKNavigationDelegate, @unchecked Sendable {
     public static let shared = WebViewFetchService()
 
@@ -38,16 +32,26 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
 
     /// Runs a WebKit fetch from a background extension queue. Returns nil on the main thread to
     /// avoid deadlocking the main run loop, or when WebKit cannot complete the request.
-    public static func fetchSync(_ request: URLRequest, timeout: TimeInterval = 36) -> [String: Any]? {
+    public nonisolated static func fetchSync(_ request: URLRequest, timeout: TimeInterval = 36) -> [String: Any]? {
         guard !Thread.isMainThread else { return nil }
         return runSync(request: request, timeout: timeout)
     }
 
     /// Fetches raw bytes through WebKit. Used for protected page images that reject URLSession.
-    public static func fetchDataSync(_ request: URLRequest, timeout: TimeInterval = 36) -> Data? {
+    public nonisolated static func fetchDataSync(_ request: URLRequest, timeout: TimeInterval = 36) -> Data? {
         guard !Thread.isMainThread else { return nil }
-        guard let result = runSync(request: request, timeout: timeout),
-              let status = result["status"] as? Int,
+        guard let result = runSync(request: request, timeout: timeout) else { return nil }
+        return extractBinaryData(from: result)
+    }
+
+    /// Async image fetch used by extension and UI image loader code.
+    public nonisolated func fetchData(_ request: URLRequest) async -> Data? {
+        guard let result = await enqueue(request) else { return nil }
+        return Self.extractBinaryData(from: result)
+    }
+
+    private nonisolated static func extractBinaryData(from result: [String: Any]) -> Data? {
+        guard let status = result["status"] as? Int,
               (200..<400).contains(status),
               result["isCloudflare"] as? Bool != true,
               let base64 = result["bodyBase64"] as? String,
@@ -58,22 +62,7 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
         return data
     }
 
-    /// Async image fetch used by extension code that can await. This is safe to call from the
-    /// main actor because WebKit work is already hopped to it.
-    public func fetchData(_ request: URLRequest) async -> Data? {
-        guard let result = await enqueue(request),
-              let status = result["status"] as? Int,
-              (200..<400).contains(status),
-              result["isCloudflare"] as? Bool != true,
-              let base64 = result["bodyBase64"] as? String,
-              let data = Data(base64Encoded: base64),
-              !data.isEmpty else {
-            return nil
-        }
-        return data
-    }
-
-    private static func runSync(request: URLRequest, timeout: TimeInterval) -> [String: Any]? {
+    private nonisolated static func runSync(request: URLRequest, timeout: TimeInterval) -> [String: Any]? {
         let semaphore = DispatchSemaphore(value: 0)
         let box = LockedBox<[String: Any]?>(nil)
         Task { @MainActor in
@@ -121,20 +110,25 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
         guard await loadOrigin(origin) else { return nil }
         var result = await evaluateFetch(request: request)
 
-        // If in-page JS fetch was rejected by Cloudflare or CORS, fallback to authentic top-level
-        // WebKit navigation for GET requests. Genuine browser navigation auto-solves non-interactive
-        // Turnstile interstitials and attaches document-level headers.
         let isBlocked = result == nil || result?["isCloudflare"] as? Bool == true || (result?["status"] as? Int ?? 0) >= 400
         let isGet = (request.httpMethod ?? "GET").uppercased() == "GET"
         let hasNoBody = request.httpBody == nil || request.httpBody?.isEmpty == true
+        let isImageAsset = isLikelyImageURL(url)
 
-        if isBlocked && isGet && hasNoBody {
+        // Only use top-level HTML navigation fallback for HTML documents, never raw image binaries.
+        if isBlocked && isGet && hasNoBody && !isImageAsset {
             if let navigatedResult = await navigateAndExtractHTML(url: url) {
                 result = navigatedResult
             }
         }
 
         return result
+    }
+
+    private nonisolated func isLikelyImageURL(_ url: URL) -> Bool {
+        let path = url.path.lowercased()
+        let exts = [".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif"]
+        return exts.contains { path.hasSuffix($0) }
     }
 
     /// Genuine top-level browser navigation fallback for protected HTML pages.
@@ -164,7 +158,6 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
         }
 
         guard success else { return nil }
-        // Brief pause to allow any Turnstile script or dynamic DOM to stabilize
         try? await Task.sleep(nanoseconds: 350_000_000)
 
         guard let htmlObj = try? await view.evaluateJavaScript("document.documentElement.outerHTML"),
@@ -211,8 +204,6 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
             frame: CGRect(x: 0, y: 0, width: 390, height: 844),
             configuration: configuration
         )
-        // Match the solver webview's native Safari runtime so the TLS fingerprint
-        // and browser characteristics match 100%.
         view.navigationDelegate = self
         view.isHidden = true
         webView = view
@@ -228,7 +219,6 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
         let view = ensureWebView()
         loadedOrigin = nil
 
-        // Resolve any previous navigation wait so a canceled request can never hang a caller.
         navigationTimeout?.cancel()
         navigationTimeout = nil
         navigationContinuation?.resume(returning: false)
@@ -292,72 +282,18 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
     private func evaluateFetch(request: URLRequest) async -> [String: Any]? {
         guard let view = webView, let url = request.url else { return nil }
 
-        // Filter out browser forbidden request headers (User-Agent, Cookie, Referer, Host).
-        // WebKit automatically manages these in the page context with authentic values.
         var safeHeaders: [String: String] = [:]
-        let forbiddenHeaders: Set<String> = [
-            "user-agent", "cookie", "cookie2", "host", "origin", "referer",
-            "connection", "content-length", "keep-alive", "te", "upgrade"
-        ]
         for (key, value) in request.allHTTPHeaderFields ?? [:] {
-            if !forbiddenHeaders.contains(key.lowercased()) {
+            if !WebViewFetchHelpers.forbiddenFetchHeaders.contains(key.lowercased()) {
                 safeHeaders[key] = value
             }
         }
 
-        let method = request.httpMethod ?? "GET"
-        let bodyBase64 = request.httpBody?.base64EncodedString() ?? ""
-
-        let script = """
-        try {
-            const options = {
-                method: method,
-                headers: headers,
-                credentials: 'include',
-                redirect: 'follow'
-            };
-            if (bodyBase64 && bodyBase64.length > 0) {
-                const bytes = Uint8Array.from(atob(bodyBase64), c => c.charCodeAt(0));
-                options.body = bytes;
-            }
-            const response = await fetch(url, options);
-            const buffer = await response.arrayBuffer();
-            const bytes = new Uint8Array(buffer);
-            let binary = '';
-            const chunk = 0x8000;
-            for (let i = 0; i < bytes.length; i += chunk) {
-                binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
-            }
-            let base64String = '';
-            try {
-                base64String = btoa(binary);
-            } catch(e) {
-                base64String = '';
-            }
-            const responseHeaders = {};
-            response.headers.forEach((value, key) => { responseHeaders[key.toLowerCase()] = value; });
-            return JSON.stringify({
-                status: response.status,
-                url: response.url,
-                headers: responseHeaders,
-                bodyBase64: base64String
-            });
-        } catch(err) {
-            return JSON.stringify({
-                status: 0,
-                error: String(err),
-                url: url,
-                headers: {},
-                bodyBase64: ""
-            });
-        }
-        """
-
         let args: [String: Any] = [
             "url": url.absoluteString,
-            "method": method,
+            "method": request.httpMethod ?? "GET",
             "headers": safeHeaders,
-            "bodyBase64": bodyBase64
+            "bodyBase64": request.httpBody?.base64EncodedString() ?? ""
         ]
 
         return await withCheckedContinuation { continuation in
@@ -366,13 +302,18 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
                 guard hasResumed.claim() else { return }
                 switch result {
                 case .success(let value):
-                    continuation.resume(returning: Self.decode(value: value))
+                    continuation.resume(returning: WebViewFetchHelpers.decode(value: value))
                 case .failure:
                     continuation.resume(returning: nil)
                 }
             }
 
-            view.callAsyncJavaScript(script, arguments: args, in: nil, in: .page) { result in
+            view.callAsyncJavaScript(
+                WebViewFetchHelpers.pageFetchScript,
+                arguments: args,
+                in: nil,
+                in: .page
+            ) { result in
                 finish(result)
             }
 
@@ -382,90 +323,6 @@ public final class WebViewFetchService: NSObject, WKNavigationDelegate, @uncheck
                 continuation.resume(returning: nil)
             }
         }
-    }
-
-    private static func decode(value: Any) -> [String: Any]? {
-        let jsonString: String
-        if let string = value as? String {
-            jsonString = string
-        } else if let dictionary = value as? [String: Any],
-                  let data = try? JSONSerialization.data(withJSONObject: dictionary),
-                  let string = String(data: data, encoding: .utf8) {
-            jsonString = string
-        } else {
-            return nil
-        }
-
-        guard let data = jsonString.data(using: .utf8),
-              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let status = object["status"] as? Int else {
-            return nil
-        }
-
-        let headers = object["headers"] as? [String: String] ?? [:]
-        let base64 = object["bodyBase64"] as? String ?? ""
-        let bodyData = Data(base64Encoded: base64) ?? Data()
-        // Decoding a multi-megabyte image as UTF-8 just to run challenge detection caused a
-        // significant memory spike in the reader. Only textual responses need a body string;
-        // image callers consume `bodyBase64` directly.
-        let contentType = (headers["content-type"] ?? "").lowercased()
-        let isTextual = contentType.isEmpty
-            || contentType.contains("text")
-            || contentType.contains("json")
-            || contentType.contains("xml")
-            || contentType.contains("javascript")
-            || contentType.contains("x-www-form-urlencoded")
-        let body = isTextual ? (String(data: bodyData, encoding: .utf8) ?? "") : ""
-        let isChallenge = CloudflareResponseDetector.isChallenge(
-            statusCode: status,
-            headers: headers,
-            body: body
-        )
-
-        return [
-            "status": status,
-            "headers": headers,
-            "body": body,
-            "bodyBase64": base64,
-            "url": object["url"] as? String ?? "",
-            "isCloudflare": isChallenge
-        ]
-    }
-}
-
-// MARK: - Small thread-safe helpers
-
-private final class LockedBox<Value>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var stored: Value
-
-    init(_ value: Value) {
-        self.stored = value
-    }
-
-    var value: Value {
-        lock.lock()
-        defer { lock.unlock() }
-        return stored
-    }
-
-    func set(_ value: Value) {
-        lock.lock()
-        stored = value
-        lock.unlock()
-    }
-}
-
-private final class LockedFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var used = false
-
-    func claim() -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard !used else { return false }
-        used = true
-        return true
     }
 }
 
@@ -478,6 +335,7 @@ public final class WebViewFetchService: NSObject, @unchecked Sendable {
     public static func fetchDataSync(_ request: URLRequest, timeout: TimeInterval = 36) -> Data? { nil }
     public func fetchData(_ request: URLRequest) async -> Data? { nil }
     public func enqueue(_ request: URLRequest) async -> [String: Any]? { nil }
+    public func resetSession() {}
 }
 
 #endif

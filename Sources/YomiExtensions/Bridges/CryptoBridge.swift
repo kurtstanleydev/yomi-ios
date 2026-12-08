@@ -1,27 +1,23 @@
 import Foundation
 import JavaScriptCore
 import CryptoKit
-import CommonCrypto
 
 public enum CryptoBridge {
     /// Injects cryptographic helpers into JavaScriptCore.
     public static func inject(into context: JSContext) {
-        
+
         // SHA-256 hash helper
         let sha256Block: @convention(block) (String) -> String = { input in
             guard let data = input.data(using: .utf8) else { return "" }
             let digest = SHA256.hash(data: data)
-            return digest.compactMap { String(format: "%02x", $0) }.joined()
+            return digest.map { String(format: "%02x", $0) }.joined()
         }
         context.setObject(sha256Block, forKeyedSubscript: "__yomi_sha256" as NSString)
 
-        // MD5 hash helper
+        // MD5 hash helper (CryptoKit.Insecure.MD5 avoids deprecated CommonCrypto CC_MD5)
         let md5Block: @convention(block) (String) -> String = { input in
             guard let data = input.data(using: .utf8) else { return "" }
-            var digest = [UInt8](repeating: 0, count: Int(CC_MD5_DIGEST_LENGTH))
-            data.withUnsafeBytes { buffer in
-                _ = CC_MD5(buffer.baseAddress, CC_LONG(data.count), &digest)
-            }
+            let digest = Insecure.MD5.hash(data: data)
             return digest.map { String(format: "%02x", $0) }.joined()
         }
         context.setObject(md5Block, forKeyedSubscript: "__yomi_md5" as NSString)

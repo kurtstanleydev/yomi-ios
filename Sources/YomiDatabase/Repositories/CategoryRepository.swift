@@ -33,7 +33,7 @@ public final class CategoryRepository: Sendable {
     /// Updates an existing category (rename, lock toggle).
     public func updateCategory(_ category: YomiCategory) async throws {
         try await dbManager.write { db in
-            var record = CategoryRecord(category: category)
+            let record = CategoryRecord(category: category)
             try record.update(db)
         }
     }
@@ -61,7 +61,8 @@ public final class CategoryRepository: Sendable {
     public func setMangaCategories(mangaId: Int64, categoryIds: [Int64]) async throws {
         try await dbManager.write { db in
             try db.execute(sql: "DELETE FROM manga_categories WHERE manga_id = ?", arguments: [mangaId])
-            for catId in categoryIds {
+            var seen = Set<Int64>()
+            for catId in categoryIds where seen.insert(catId).inserted {
                 try MangaCategoryRecord(mangaId: mangaId, categoryId: catId).insert(db)
             }
         }

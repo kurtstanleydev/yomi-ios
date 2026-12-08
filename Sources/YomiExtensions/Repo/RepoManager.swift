@@ -302,20 +302,31 @@ public final class RepoManager: @unchecked Sendable {
         if package.scriptUrl.hasSuffix(".js"), let url = URL(string: package.scriptUrl) {
             var request = URLRequest(url: url)
             request.setValue(NetworkBridge.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-            let (data, _) = try await URLSession.shared.data(for: request)
-            try data.write(to: targetScriptURL)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+                throw YomiError.httpError(statusCode: http.statusCode, body: nil)
+            }
+            try data.write(to: targetScriptURL, options: .atomic)
         } else {
             // Generate compliant JavaScriptCore scraper script for HTML web scraping
             let generatedScript = generateScraperScript(for: package)
             guard let scriptData = generatedScript.data(using: .utf8) else {
                 throw YomiError.storageError("Failed to encode scraper script")
             }
-            try scriptData.write(to: targetScriptURL)
+            try scriptData.write(to: targetScriptURL, options: .atomic)
         }
 
         // Save manifest metadata
-        let isMangaKakalot = package.baseUrl.lowercased().contains("mangakakalot") || package.name.lowercased().contains("mangakakalot")
-        let effectiveBaseUrl = isMangaKakalot ? "https://www.mangakakalove.com" : package.baseUrl
+        let baseLower = package.baseUrl.lowercased()
+        let nameLower = package.name.lowercased()
+        let effectiveBaseUrl: String
+        if baseLower.contains("mangakakalot") || baseLower.contains("mangagoku") || nameLower.contains("mangakakalot") {
+            effectiveBaseUrl = "https://www.mangakakalove.com"
+        } else if baseLower.contains("asuracomic.net") {
+            effectiveBaseUrl = "https://asurascans.com"
+        } else {
+            effectiveBaseUrl = package.baseUrl
+        }
         let manifest = SourceManifest(
             id: package.id,
             name: package.name,
@@ -327,7 +338,7 @@ public final class RepoManager: @unchecked Sendable {
         )
         let metaURL = extDir.appendingPathComponent("\(package.id).json")
         let metaData = try JSONEncoder().encode(manifest)
-        try metaData.write(to: metaURL)
+        try metaData.write(to: metaURL, options: .atomic)
 
         return targetScriptURL.path
     }

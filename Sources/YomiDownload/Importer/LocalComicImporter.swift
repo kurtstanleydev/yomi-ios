@@ -7,22 +7,26 @@ public enum LocalComicImporter {
     public static let localSourceId: Int64 = 0
 
     /// Imports an external comic archive into Yomi's local storage sandbox.
-    public static func importArchive(from sourceURL: URL) throws -> (Manga, Chapter) {
+    public static func importArchive(from sourceURL: URL, storageDirectory: URL? = nil) throws -> (Manga, Chapter) {
         let fileManager = FileManager.default
 
-        // Request security-scoped access if needed
         let hasScopedAccess = sourceURL.startAccessingSecurityScopedResource()
         defer {
             if hasScopedAccess { sourceURL.stopAccessingSecurityScopedResource() }
         }
 
-        let appSupport = try fileManager.url(
-            for: .applicationSupportDirectory,
-            in: .userDomainMask,
-            appropriateFor: nil,
-            create: true
-        )
-        let localDir = appSupport.appendingPathComponent("Yomi/local_comics", isDirectory: true)
+        let localDir: URL
+        if let storageDirectory {
+            localDir = storageDirectory
+        } else {
+            let appSupport = try fileManager.url(
+                for: .applicationSupportDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+            localDir = appSupport.appendingPathComponent("Yomi/local_comics", isDirectory: true)
+        }
         if !fileManager.fileExists(atPath: localDir.path) {
             try fileManager.createDirectory(at: localDir, withIntermediateDirectories: true)
         }
@@ -31,10 +35,16 @@ public enum LocalComicImporter {
         let destinationURL = localDir.appendingPathComponent("\(UUID().uuidString).cbz")
         try fileManager.copyItem(at: sourceURL, to: destinationURL)
 
-        // Parse ComicInfo.xml or fallback to filename
-        let pages = try CBZArchiver.readCBZPages(from: destinationURL)
-        guard !pages.isEmpty else {
-            throw YomiError.storageError("Archive contains no readable image files")
+        let pages: [ReaderPage]
+        do {
+            pages = try CBZArchiver.readCBZPages(from: destinationURL)
+            guard !pages.isEmpty else {
+                throw YomiError.storageError("Archive contains no readable image files")
+            }
+        } catch {
+            // Avoid leaking orphaned copies on disk when an invalid or empty archive fails import.
+            try? fileManager.removeItem(at: destinationURL)
+            throw error
         }
 
         var mangaTitle = fileName
@@ -44,23 +54,22 @@ public enum LocalComicImporter {
         var artist: String?
         var desc: String?
 
-        // Try extracting ComicInfo.xml
         if let xmlData = try? CBZArchiver.extractData(from: destinationURL, entryPath: "ComicInfo.xml"),
            let xmlString = String(data: xmlData, encoding: .utf8) {
-            if let series = extractXMLTag(from: xmlString, tag: "Series") { mangaTitle = series }
+            if let series = extractXMLTag(from: xmlString, tag: "Series"), !series.isEmpty { mangaTitle = series }
             if let numStr = extractXMLTag(from: xmlString, tag: "Number"), let num = Float(numStr) { chapterNumber = num }
-            if let title = extractXMLTag(from: xmlString, tag: "Title") { chapterName = title }
-            author = extractXMLTag(from: xmlString, tag: "Writer")
-            artist = extractXMLTag(from: xmlString, tag: "Penciller")
-            desc = extractXMLTag(from: xmlString, tag: "Summary")
+            if let title = extractXMLTag(from: xmlString, tag: "Title"), !title.isEmpty { chapterName = title }
+            author = extractXMLTag(from: xmlString, tag: "Writer").flatMap { $0.isEmpty ? nil : $0 }
+            artist = extractXMLTag(from: xmlString, tag: "Penciller").flatMap { $0.isEmpty ? nil : $0 }
+            desc = extractXMLTag(from: xmlString, tag: "Summary").flatMap { $0.isEmpty ? nil : $0 }
         }
 
-        // Extract first page as cover
         var coverPath: String?
         if let firstPage = pages.first,
-           let entryPath = firstPage.url.components(separatedBy: "#").last,
+           let entryPath = firstPage.archiveEntry ?? firstPage.url.components(separatedBy: "#").last,
            let coverData = try? CBZArchiver.extractData(from: destinationURL, entryPath: entryPath) {
-            let coverURL = localDir.appendingPathComponent("\(UUID().uuidString)_cover.jpg")
+            let ext = CBZArchiver.detectImageExtension(for: coverData)
+            let coverURL = localDir.appendingPathComponent("\(UUID().uuidString)_cover.\(ext)")
             try? coverData.write(to: coverURL)
             coverPath = coverURL.path
         }
@@ -90,11 +99,21 @@ public enum LocalComicImporter {
         return (manga, chapter)
     }
 
-    private static func extractXMLTag(from xml: String, tag: String) -> String? {
+    static func extractXMLTag(from xml: String, tag: String) -> String? {
         let pattern = "<\(tag)>(.*?)</\(tag)>"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .dotMatchesLineSeparators) else { return nil }
         let nsString = xml as NSString
         guard let match = regex.firstMatch(in: xml, options: [], range: NSRange(location: 0, length: nsString.length)) else { return nil }
-        return nsString.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let raw = nsString.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        return unescapeXML(raw)
+    }
+
+    private static func unescapeXML(_ str: String) -> String {
+        str
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&apos;", with: "'")
+            .replacingOccurrences(of: "&amp;", with: "&")
     }
 }

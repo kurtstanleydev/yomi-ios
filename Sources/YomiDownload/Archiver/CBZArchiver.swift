@@ -20,7 +20,9 @@ public final class CBZWriter {
             try fileManager.removeItem(at: destinationURL)
         }
         do {
-            archive = try Archive(url: destinationURL, accessMode: .create)
+            // Explicitly type as non-optional Archive so Swift resolves the throwing initializer.
+            let created: Archive = try Archive(url: destinationURL, accessMode: .create)
+            self.archive = created
         } catch {
             throw YomiError.storageError("Failed to initialize CBZ archive at \(destinationURL.path): \(error.localizedDescription)")
         }
@@ -30,18 +32,9 @@ public final class CBZWriter {
         guard let archive else {
             throw YomiError.storageError("CBZ writer is already closed")
         }
-        let fileName = String(format: "%03d.jpg", pageCount)
-        let count = UInt32(data.count)
-        try archive.addEntry(
-            with: fileName,
-            type: .file,
-            uncompressedSize: count,
-            compressionMethod: .none
-        ) { position, size in
-            let start = Int(position)
-            let length = Int(size)
-            return data.subdata(in: start..<(start + length))
-        }
+        let ext = CBZArchiver.detectImageExtension(for: data)
+        let fileName = String(format: "%03d.%@", pageCount, ext)
+        try CBZArchiver.addDataEntry(to: archive, name: fileName, data: data, compressionMethod: .none)
         pageCount += 1
     }
 
@@ -54,17 +47,7 @@ public final class CBZWriter {
             pageCount: pageCount
         )
         if let xmlData = comicInfoXML.data(using: .utf8) {
-            let count = UInt32(xmlData.count)
-            try archive.addEntry(
-                with: "ComicInfo.xml",
-                type: .file,
-                uncompressedSize: count,
-                compressionMethod: .deflate
-            ) { position, size in
-                let start = Int(position)
-                let length = Int(size)
-                return xmlData.subdata(in: start..<(start + length))
-            }
+            try CBZArchiver.addDataEntry(to: archive, name: "ComicInfo.xml", data: xmlData, compressionMethod: .deflate)
         }
         self.archive = nil
     }
@@ -72,7 +55,7 @@ public final class CBZWriter {
 
 /// Packages downloaded chapter images and ComicInfo.xml metadata into standard .cbz zip archives.
 public enum CBZArchiver {
-    
+
     /// Creates a .cbz archive at destinationURL containing image pages and metadata.
     public static func createCBZ(
         at destinationURL: URL,
@@ -92,7 +75,6 @@ public enum CBZArchiver {
             throw YomiError.storageError("Failed to initialize CBZ archive at \(destinationURL.path): \(error.localizedDescription)")
         }
 
-        // Generate ComicInfo.xml
         let comicInfoXML = makeComicInfoXML(
             manga: manga,
             chapter: chapter,
@@ -100,27 +82,17 @@ public enum CBZArchiver {
         )
 
         if let xmlData = comicInfoXML.data(using: .utf8) {
-            let count = UInt32(xmlData.count)
-            try archive.addEntry(with: "ComicInfo.xml", type: .file, uncompressedSize: count, compressionMethod: .deflate) { position, size in
-                let start = Int(position)
-                let length = Int(size)
-                return xmlData.subdata(in: start..<(start + length))
-            }
+            try addDataEntry(to: archive, name: "ComicInfo.xml", data: xmlData, compressionMethod: .deflate)
         }
 
-        // Add page image files
         for (index, data) in pageDataList.enumerated() {
-            let fileName = String(format: "%03d.jpg", index)
-            let count = UInt32(data.count)
-            try archive.addEntry(with: fileName, type: .file, uncompressedSize: count, compressionMethod: .none) { position, size in
-                let start = Int(position)
-                let length = Int(size)
-                return data.subdata(in: start..<(start + length))
-            }
+            let ext = detectImageExtension(for: data)
+            let fileName = String(format: "%03d.%@", index, ext)
+            try addDataEntry(to: archive, name: fileName, data: data, compressionMethod: .none)
         }
     }
 
-    /// Reads all page image entries from an existing .cbz archive in alphabetical order.
+    /// Reads all page image entries from an existing .cbz archive in natural numeric order.
     public static func readCBZPages(from archiveURL: URL) throws -> [ReaderPage] {
         let archive: Archive
         do {
@@ -130,9 +102,16 @@ public enum CBZArchiver {
         }
 
         let imageEntries = archive.filter { entry in
-            let ext = (entry.path as NSString).pathExtension.lowercased()
-            return ["jpg", "jpeg", "png", "webp", "gif"].contains(ext)
-        }.sorted { $0.path < $1.path }
+            guard entry.type == .file else { return false }
+            let path = entry.path
+            if path.hasPrefix("__MACOSX/") || path.contains("/__MACOSX/") { return false }
+            let fileName = (path as NSString).lastPathComponent
+            if fileName.hasPrefix("._") || fileName.hasPrefix(".") { return false }
+            let ext = (fileName as NSString).pathExtension.lowercased()
+            return ["jpg", "jpeg", "png", "webp", "gif", "avif", "heic"].contains(ext)
+        }.sorted {
+            $0.path.localizedStandardCompare($1.path) == .orderedAscending
+        }
 
         return imageEntries.enumerated().map { index, entry in
             ReaderPage(
@@ -165,6 +144,42 @@ public enum CBZArchiver {
         return data
     }
 
+    static func addDataEntry(
+        to archive: Archive,
+        name: String,
+        data: Data,
+        compressionMethod: CompressionMethod
+    ) throws {
+        try archive.addEntry(
+            with: name,
+            type: .file,
+            uncompressedSize: Int64(data.count),
+            compressionMethod: compressionMethod,
+            provider: { (position: Int64, size: Int) -> Data in
+                let start = Int(position)
+                let end = min(start + size, data.count)
+                guard start < end else { return Data() }
+                return data.subdata(in: start..<end)
+            }
+        )
+    }
+
+    static func detectImageExtension(for data: Data) -> String {
+        guard data.count >= 12 else { return "jpg" }
+        let bytes = [UInt8](data.prefix(12))
+        if bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 {
+            return "png"
+        }
+        if bytes[0] == 0x52 && bytes[1] == 0x49 && bytes[2] == 0x46 && bytes[3] == 0x46
+            && bytes[8] == 0x57 && bytes[9] == 0x45 && bytes[10] == 0x42 && bytes[11] == 0x50 {
+            return "webp"
+        }
+        if bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46 {
+            return "gif"
+        }
+        return "jpg"
+    }
+
     static func makeComicInfoXML(manga: Manga, chapter: Chapter, pageCount: Int) -> String {
         """
         <?xml version="1.0" encoding="utf-8"?>
@@ -181,7 +196,7 @@ public enum CBZArchiver {
     }
 
     private static func escapeXML(_ str: String) -> String {
-        return str
+        str
             .replacingOccurrences(of: "&", with: "&amp;")
             .replacingOccurrences(of: "<", with: "&lt;")
             .replacingOccurrences(of: ">", with: "&gt;")

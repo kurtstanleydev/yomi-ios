@@ -77,4 +77,52 @@ final class MangaModelTests: XCTestCase {
         savedCh.id = 99
         XCTAssertEqual(savedCh.stableId, "ch_99")
     }
+
+    func testBiometricForegroundWithoutBackgroundDoesNotRelock() {
+        let suiteName = "yomi.test.biometric.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(true, forKey: "yomi_app_lock_enabled")
+        defaults.set(LockGracePeriod.immediately.rawValue, forKey: "yomi_lock_grace_period")
+
+        let manager = BiometricSecurityManager(defaults: defaults)
+        XCTAssertFalse(manager.isUnlocked, "Should start locked when app lock is enabled")
+
+        // Simulate Face ID succeeding, followed by .inactive -> .active without entering background.
+        manager.isUnlocked = true
+        manager.lastBackgroundTime = nil
+        manager.handleAppWillEnterForeground()
+        XCTAssertTrue(manager.isUnlocked, "Transient active transitions without backgrounding must not re-lock")
+
+        // Simulate actual backgrounding with immediate grace period.
+        manager.handleAppDidEnterBackground()
+        XCTAssertNotNil(manager.lastBackgroundTime)
+        manager.handleAppWillEnterForeground()
+        XCTAssertFalse(manager.isUnlocked, "Returning from background past grace period must re-lock")
+        XCTAssertNil(manager.lastBackgroundTime)
+
+        // Disabling app lock should unlock cleanly.
+        manager.isAppLockEnabled = false
+        XCTAssertTrue(manager.isUnlocked)
+    }
+
+    func testBiometricGracePeriodPreservesUnlockWithinWindow() {
+        let suiteName = "yomi.test.biometric.grace.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        defaults.set(true, forKey: "yomi_app_lock_enabled")
+        defaults.set(LockGracePeriod.fiveMinutes.rawValue, forKey: "yomi_lock_grace_period")
+
+        let manager = BiometricSecurityManager(defaults: defaults)
+        manager.isUnlocked = true
+        manager.lastBackgroundTime = Date().addingTimeInterval(-30)
+        manager.handleAppWillEnterForeground()
+        XCTAssertTrue(manager.isUnlocked, "Returning within 5-minute grace window should stay unlocked")
+
+        manager.lastBackgroundTime = Date().addingTimeInterval(-400)
+        manager.handleAppWillEnterForeground()
+        XCTAssertFalse(manager.isUnlocked, "Returning after 5-minute grace window must lock")
+    }
 }

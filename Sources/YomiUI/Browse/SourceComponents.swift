@@ -27,11 +27,6 @@ public struct SourceIconView: View {
                     .aspectRatio(contentMode: .fill)
             } else {
                 placeholder
-                    .task(id: iconUrl) {
-                        guard let iconUrl, !iconUrl.isEmpty else { return }
-                        let target = CGSize(width: size * 2, height: size * 2)
-                        cachedImage = await YomiImageCache.shared.loadImage(from: iconUrl, targetSize: target)
-                    }
             }
             #else
             AsyncImage(url: URL(string: iconUrl ?? "")) { phase in
@@ -50,6 +45,24 @@ public struct SourceIconView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(YomiTheme.border, lineWidth: 0.5)
         )
+        #if canImport(UIKit)
+        .task(id: iconUrl) {
+            guard let iconUrl, !iconUrl.isEmpty else {
+                cachedImage = nil
+                return
+            }
+            let target = CGSize(width: size * 2, height: size * 2)
+            let key = YomiImageCache.shared.cacheKey(for: iconUrl, targetSize: target)
+            if let existing = YomiImageCache.shared.image(for: key) {
+                cachedImage = existing
+                return
+            }
+            cachedImage = nil
+            let loaded = await YomiImageCache.shared.loadImage(from: iconUrl, targetSize: target)
+            guard !Task.isCancelled else { return }
+            cachedImage = loaded
+        }
+        #endif
     }
 
     private var placeholder: some View {

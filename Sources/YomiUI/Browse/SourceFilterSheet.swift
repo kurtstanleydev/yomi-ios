@@ -97,16 +97,16 @@ public struct SourceFilterSheet: View {
                                     .foregroundStyle(YomiTheme.textSecondary)
                             case .included:
                                 Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(Color.green)
+                                    .foregroundStyle(YomiTheme.success)
                                 Text("Included")
                                     .font(.subheadline)
-                                    .foregroundStyle(Color.green)
+                                    .foregroundStyle(YomiTheme.success)
                             case .excluded:
                                 Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(Color.red)
+                                    .foregroundStyle(YomiTheme.danger)
                                 Text("Excluded")
                                     .font(.subheadline)
-                                    .foregroundStyle(Color.red)
+                                    .foregroundStyle(YomiTheme.danger)
                             }
                         }
                         .padding(.horizontal, 10)
@@ -163,5 +163,6 @@ public struct SourceFilterSheet: View {
                 }
             }
         }
+        .listRowBackground(YomiTheme.surface)
     }
 }

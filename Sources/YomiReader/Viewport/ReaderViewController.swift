@@ -17,10 +17,16 @@ public final class ReaderViewController: UIViewController {
 
     public var pages: [ReaderPage] = [] {
         didSet {
+            cancelAllInFlightLoads()
             loadGeneration &+= 1
             pageImages.removeAll()
+            pageAspectRatios.removeAll()
             loadingIndices.removeAll()
+            failedIndices.removeAll()
+            pendingScrollIndex = nil
+            currentPageIndex = 0
             if isViewLoaded {
+                collectionView.collectionViewLayout.invalidateLayout()
                 collectionView.reloadData()
             }
         }
@@ -29,18 +35,19 @@ public final class ReaderViewController: UIViewController {
     public var viewer: MangaViewer = .defaultViewer {
         didSet {
             guard oldValue != viewer else { return }
-            if isViewLoaded {
-                configureLayout()
-            }
+            if isViewLoaded { configureLayout() }
         }
     }
 
     public var isAutocropEnabled: Bool = false {
         didSet {
             guard oldValue != isAutocropEnabled else { return }
-            if isViewLoaded {
-                collectionView.reloadData()
-            }
+            cancelAllInFlightLoads()
+            loadGeneration &+= 1
+            pageImages.removeAll()
+            loadingIndices.removeAll()
+            failedIndices.removeAll()
+            if isViewLoaded { collectionView.reloadData() }
         }
     }
 
@@ -53,35 +60,81 @@ public final class ReaderViewController: UIViewController {
     }
     public var isInvertColorsEnabled: Bool = false {
         didSet {
-            guard oldValue != isInvertColorsEnabled else { return }
-            // This property is assigned by the SwiftUI bridge before viewDidLoad; touching
-            // collectionView then would trap on a nil implicitly-unwrapped optional.
-            guard isViewLoaded else { return }
+            guard oldValue != isInvertColorsEnabled, isViewLoaded else { return }
             applyInvertColors()
         }
     }
 
     public internal(set) var currentPageIndex: Int = 0
+    public var source: (any SourceProtocol)?
 
     var collectionView: UICollectionView!
     let brightnessOverlay = UIView()
     var pageImages: [Int: UIImage] = [:]
+    var pageAspectRatios: [Int: CGFloat] = [:]
     var loadingIndices: Set<Int> = []
-    /// Incremented whenever `pages` changes so stale async loads cannot write into a new chapter.
+    var failedIndices: Set<Int> = []
+    var inFlightTasks: [Int: Task<Void, Never>] = [:]
+    var isTransitioningSize: Bool = false
+    var pendingScrollIndex: Int?
     var loadGeneration: Int = 0
-    public var source: (any SourceProtocol)?
+    var singleTapGesture: UITapGestureRecognizer?
 
     public override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-
         setupCollectionView()
         setupBrightnessOverlay()
         setupGestures()
-
-        // Apply reader settings that may have been assigned before the view existed.
         applyInvertColors()
         brightnessOverlay.alpha = max(0, min(0.9, 1.0 - customBrightness))
+    }
+
+    public override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        if let pending = pendingScrollIndex,
+           !pages.isEmpty,
+           collectionView.bounds.width > 0,
+           collectionView.bounds.height > 0 {
+            pendingScrollIndex = nil
+            scrollToPage(index: min(pending, pages.count - 1), animated: false)
+        }
+    }
+
+    public override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        if parent == nil {
+            cancelAllInFlightLoads()
+        }
+    }
+
+    var isVerticalLayout: Bool {
+        viewer == .webtoon || viewer == .vertical || viewer == .defaultViewer
+    }
+
+    var resolvedViewportSize: CGSize {
+        if isViewLoaded && collectionView != nil && collectionView.bounds.width > 0 && collectionView.bounds.height > 0 {
+            return collectionView.bounds.size
+        }
+        if isViewLoaded && view.bounds.width > 0 && view.bounds.height > 0 {
+            return view.bounds.size
+        }
+        if let screenBounds = view.window?.windowScene?.screen.bounds, screenBounds.width > 0 {
+            return screenBounds.size
+        }
+        return CGSize(width: 390, height: 844)
+    }
+
+    var resolvedDisplayScale: CGFloat {
+        if let scale = view.window?.windowScene?.screen.scale, scale > 0 {
+            return scale
+        }
+        return max(1.0, traitCollection.displayScale)
+    }
+
+    func cancelAllInFlightLoads() {
+        for task in inFlightTasks.values { task.cancel() }
+        inFlightTasks.removeAll()
     }
 
     private func applyInvertColors() {
@@ -102,7 +155,6 @@ public final class ReaderViewController: UIViewController {
         collectionView.showsVerticalScrollIndicator = false
         collectionView.showsHorizontalScrollIndicator = false
         collectionView.register(ReaderCollectionViewCell.self, forCellWithReuseIdentifier: ReaderCollectionViewCell.reuseIdentifier)
-
         view.addSubview(collectionView)
         configureLayout()
     }
@@ -116,117 +168,63 @@ public final class ReaderViewController: UIViewController {
         view.addSubview(brightnessOverlay)
     }
 
-    private func setupGestures() {
-        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
-        tap.numberOfTapsRequired = 1
-        view.addGestureRecognizer(tap)
-    }
-
     public func configureLayout() {
         guard let layout = collectionView.collectionViewLayout as? UICollectionViewFlowLayout else { return }
+        let targetPage = currentPageIndex
 
         switch viewer {
         case .webtoon:
             layout.scrollDirection = .vertical
             collectionView.isPagingEnabled = false
             collectionView.semanticContentAttribute = .unspecified
-
         case .rightToLeft:
             layout.scrollDirection = .horizontal
             collectionView.isPagingEnabled = true
             collectionView.semanticContentAttribute = .forceRightToLeft
-
         case .leftToRight:
             layout.scrollDirection = .horizontal
             collectionView.isPagingEnabled = true
             collectionView.semanticContentAttribute = .forceLeftToRight
-
         case .continuousHorizontal:
             layout.scrollDirection = .horizontal
             collectionView.isPagingEnabled = false
             collectionView.semanticContentAttribute = .unspecified
-
         case .defaultViewer, .vertical:
             layout.scrollDirection = .vertical
             collectionView.isPagingEnabled = true
             collectionView.semanticContentAttribute = .unspecified
         }
 
+        layout.invalidateLayout()
         collectionView.reloadData()
-    }
-
-    // MARK: - Navigation
-
-    @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
-        let location = gesture.location(in: view)
-        let isRTL = viewer == .rightToLeft
-        let action = TapZoneDetector.action(for: location, in: view.bounds, layout: tapZoneLayout, isRTL: isRTL)
-
-        switch action {
-        case .previousPage:
-            goToPreviousPage()
-        case .nextPage:
-            goToNextPage()
-        case .toggleMenu:
-            delegate?.readerViewControllerDidToggleHUD(self)
+        if !pages.isEmpty {
+            scrollToPage(index: min(targetPage, pages.count - 1), animated: false)
         }
-    }
-
-    public func goToNextPage() {
-        if currentPageIndex < pages.count - 1 {
-            scrollToPage(index: currentPageIndex + 1, animated: true)
-        } else {
-            delegate?.readerViewControllerRequestsNextChapter(self)
-        }
-    }
-
-    public func goToPreviousPage() {
-        if currentPageIndex > 0 {
-            scrollToPage(index: currentPageIndex - 1, animated: true)
-        } else {
-            delegate?.readerViewControllerRequestsPreviousChapter(self)
-        }
-    }
-
-    public func scrollToPage(index: Int, animated: Bool) {
-        guard index >= 0 && index < pages.count else { return }
-        currentPageIndex = index
-        guard isViewLoaded, let cv = collectionView else { return }
-
-        guard cv.numberOfSections > 0, cv.numberOfItems(inSection: 0) > index else {
-            // Collection view has not finished layout yet; schedule on next main loop cycle
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.isViewLoaded, let cv = self.collectionView else { return }
-                if cv.numberOfSections > 0 && cv.numberOfItems(inSection: 0) > index {
-                    let indexPath = IndexPath(item: index, section: 0)
-                    let scrollPosition: UICollectionView.ScrollPosition = (self.viewer == .webtoon || self.viewer == .vertical) ? .top : .centeredHorizontally
-                    cv.scrollToItem(at: indexPath, at: scrollPosition, animated: animated)
-                }
-            }
-            return
-        }
-
-        let indexPath = IndexPath(item: index, section: 0)
-        let scrollPosition: UICollectionView.ScrollPosition = (viewer == .webtoon || viewer == .vertical) ? .top : .centeredHorizontally
-        cv.scrollToItem(at: indexPath, at: scrollPosition, animated: animated)
-        delegate?.readerViewController(self, didChangePage: currentPageIndex, totalPages: pages.count)
     }
 
     public override func didReceiveMemoryWarning() {
         super.didReceiveMemoryWarning()
         let current = currentPageIndex
         pageImages = pageImages.filter { $0.key == current }
+        for (idx, task) in inFlightTasks where idx != current {
+            task.cancel()
+            inFlightTasks.removeValue(forKey: idx)
+            loadingIndices.remove(idx)
+        }
         ImageDownsampler.shared.purgeMemory()
     }
 
     public override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
         let targetPage = currentPageIndex
+        isTransitioningSize = true
         coordinator.animate(alongsideTransition: { [weak self] _ in
-            guard let self = self, self.isViewLoaded, let cv = self.collectionView else { return }
+            guard let self, self.isViewLoaded, let cv = self.collectionView else { return }
             cv.collectionViewLayout.invalidateLayout()
         }) { [weak self] _ in
-            guard let self = self, self.isViewLoaded, let cv = self.collectionView else { return }
+            guard let self else { return }
+            self.isTransitioningSize = false
+            guard self.isViewLoaded else { return }
             self.scrollToPage(index: targetPage, animated: false)
         }
     }

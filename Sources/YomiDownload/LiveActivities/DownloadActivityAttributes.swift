@@ -41,15 +41,15 @@ public struct DownloadActivityAttributes: ActivityAttributes {
 public final class DownloadActivityController: @unchecked Sendable {
     public static let shared = DownloadActivityController()
 
+    private let lock = NSLock()
     private var activeActivity: Activity<DownloadActivityAttributes>?
 
     private init() {}
 
-    /// Starts a Dynamic Island Live Activity for a downloading chapter.
+    /// Starts or updates a Dynamic Island Live Activity for a downloading chapter.
     public func startActivity(mangaTitle: String, chapterName: String, totalPages: Int, remainingCount: Int) {
         guard ActivityAuthorizationInfo().areActivitiesEnabled else { return }
 
-        let attributes = DownloadActivityAttributes()
         let initialContent = DownloadActivityAttributes.ContentState(
             currentMangaTitle: mangaTitle,
             currentChapterName: chapterName,
@@ -59,11 +59,20 @@ public final class DownloadActivityController: @unchecked Sendable {
             progress: 0.0
         )
 
+        if let existing = currentActivity() {
+            Task {
+                await existing.update(.init(state: initialContent, staleDate: nil))
+            }
+            return
+        }
+
+        let attributes = DownloadActivityAttributes()
         do {
-            activeActivity = try Activity.request(
+            let created = try Activity.request(
                 attributes: attributes,
                 content: .init(state: initialContent, staleDate: nil)
             )
+            setActiveActivity(created)
         } catch {
             print("[DownloadActivity] Failed to request Live Activity: \(error)")
         }
@@ -71,7 +80,7 @@ public final class DownloadActivityController: @unchecked Sendable {
 
     /// Updates the Live Activity with latest page progress.
     public func updateProgress(mangaTitle: String, chapterName: String, downloadedPages: Int, totalPages: Int, remainingCount: Int) {
-        guard let activity = activeActivity else { return }
+        guard let activity = currentActivity() else { return }
 
         let progress = totalPages > 0 ? Double(downloadedPages) / Double(totalPages) : 0.0
         let updatedContent = DownloadActivityAttributes.ContentState(
@@ -90,11 +99,30 @@ public final class DownloadActivityController: @unchecked Sendable {
 
     /// Dismisses the Live Activity once all chapter downloads are complete.
     public func endActivity() {
-        guard let activity = activeActivity else { return }
+        guard let activity = takeActiveActivity() else { return }
         Task {
             await activity.end(nil, dismissalPolicy: .immediate)
-            self.activeActivity = nil
         }
+    }
+
+    private func currentActivity() -> Activity<DownloadActivityAttributes>? {
+        lock.lock()
+        defer { lock.unlock() }
+        return activeActivity
+    }
+
+    private func setActiveActivity(_ activity: Activity<DownloadActivityAttributes>) {
+        lock.lock()
+        defer { lock.unlock() }
+        activeActivity = activity
+    }
+
+    private func takeActiveActivity() -> Activity<DownloadActivityAttributes>? {
+        lock.lock()
+        defer { lock.unlock() }
+        let current = activeActivity
+        activeActivity = nil
+        return current
     }
 }
 #else

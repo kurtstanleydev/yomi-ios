@@ -27,6 +27,7 @@ public final class DatabaseManager: @unchecked Sendable {
             config.qos = .userInitiated
             // Write-Ahead Logging for non-blocking concurrent reads
             config.foreignKeysEnabled = true
+            config.busyMode = .timeout(5.0)
             
             let pool = try DatabasePool(path: dbURL.path, configuration: config)
             self.init(dbWriter: pool)
@@ -40,6 +41,7 @@ public final class DatabaseManager: @unchecked Sendable {
     public static func makeInMemory() throws -> DatabaseManager {
         var config = Configuration()
         config.foreignKeysEnabled = true
+        config.busyMode = .timeout(5.0)
         let queue = try DatabaseQueue(configuration: config)
         let manager = DatabaseManager(dbWriter: queue)
         try manager.setupMigrations()

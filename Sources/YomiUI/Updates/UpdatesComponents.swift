@@ -64,59 +64,64 @@ struct UpdateRowView: View {
     var body: some View {
         HStack(spacing: 12) {
             Button(action: onOpenDetail) {
-                YomiCoverImage(
-                    urlString: item.effectiveThumbnailUrl,
-                    title: item.mangaTitle,
-                    cornerRadius: 6
-                )
-                .frame(width: 44, height: 62)
-                .clipped()
+                HStack(spacing: 12) {
+                    YomiCoverImage(
+                        urlString: item.effectiveThumbnailUrl,
+                        title: item.mangaTitle,
+                        cornerRadius: 6,
+                        sourceId: item.sourceId
+                    )
+                    .frame(width: 44, height: 62)
+                    .clipped()
+
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(item.mangaTitle)
+                            .font(YomiFont.cardTitle)
+                            .foregroundStyle(YomiTheme.textPrimary)
+                            .lineLimit(1)
+
+                        HStack(spacing: 6) {
+                            if !item.read {
+                                Circle()
+                                    .fill(YomiTheme.unreadBadge)
+                                    .frame(width: 5, height: 5)
+                            }
+                            Text(item.displayChapterTitle)
+                                .font(YomiFont.caption)
+                                .foregroundStyle(item.read ? YomiTheme.textTertiary : YomiTheme.textPrimary)
+                                .lineLimit(1)
+                        }
+
+                        HStack(spacing: 6) {
+                            YomiTag(sourceName, tint: YomiTheme.textTertiary)
+                            Text(relativeDate)
+                                .font(YomiFont.micro)
+                                .foregroundStyle(YomiTheme.textTertiary)
+                            if isDownloaded {
+                                Image(systemName: "arrow.down.circle.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundStyle(YomiTheme.success)
+                            }
+                        }
+                    }
+
+                    Spacer(minLength: 4)
+                }
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.mangaTitle)
-                    .font(YomiFont.cardTitle)
-                    .foregroundStyle(YomiTheme.textPrimary)
-                    .lineLimit(1)
-
-                HStack(spacing: 6) {
-                    if !item.read {
-                        Circle()
-                            .fill(YomiTheme.unreadBadge)
-                            .frame(width: 5, height: 5)
-                    }
-                    Text(item.displayChapterTitle)
-                        .font(YomiFont.caption)
-                        .foregroundStyle(item.read ? YomiTheme.textTertiary : YomiTheme.textPrimary)
-                        .lineLimit(1)
-                }
-
-                HStack(spacing: 6) {
-                    YomiTag(sourceName, tint: YomiTheme.textTertiary)
-                    Text(relativeDate)
-                        .font(YomiFont.micro)
-                        .foregroundStyle(YomiTheme.textTertiary)
-                    if isDownloaded {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 9))
-                            .foregroundStyle(YomiTheme.success)
-                    }
-                }
-            }
-
-            Spacer(minLength: 4)
 
             HStack(spacing: 8) {
                 Button(action: onOpenReader) {
                     Image(systemName: "play.fill")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.white)
-                        .frame(width: 28, height: 28)
+                        .frame(width: 30, height: 30)
                         .background(YomiTheme.accent)
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Read chapter")
 
                 Button(action: onToggleDownload) {
                     Image(systemName: isDownloaded ? "checkmark.circle.fill" : "arrow.down.circle")
@@ -125,6 +130,7 @@ struct UpdateRowView: View {
                         .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isDownloaded ? "Manage download" : "Download chapter")
             }
         }
         .padding(.vertical, 8)

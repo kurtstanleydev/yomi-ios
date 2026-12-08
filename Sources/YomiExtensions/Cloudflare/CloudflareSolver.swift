@@ -7,11 +7,10 @@ import YomiCore
 ///
 /// Flow:
 /// 1. A JS extension request is blocked by Cloudflare and raises `__CLOUDFLARE_BLOCKED__`.
-/// 2. The origin homepage of the challenged host is loaded in a `WKWebView` sheet so the
+/// 2. The challenged page (or origin for binary/API URLs) is loaded in a `WKWebView` sheet so the
 ///    managed challenge / Turnstile widget can run.
 /// 3. The solver polls the `WKHTTPCookieStore` until a host-scoped `cf_clearance` cookie exists.
-///    (`__cf_bm` is NOT sufficient: Cloudflare sets it for every visitor, so trusting it made the
-///    app silently "succeed" before the challenge was ever solved.)
+///    (`__cf_bm` is NOT sufficient: Cloudflare sets it for every visitor.)
 /// 4. Clearance cookies are copied into `HTTPCookieStorage.shared` so `URLSession` can replay them.
 @Observable
 public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked Sendable {
@@ -28,7 +27,8 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
     private var pendingChallenges: [PendingChallenge] = []
     private var pollTimer: Task<Void, Never>?
     private var challengeHost: String = ""
-    /// Invalidates cookie-store callbacks from a challenge whose sheet has already closed.
+    private var isPreparingChallenge: Bool = false
+    /// Invalidates cookie-store callbacks and in-flight preparation when a challenge closes or cancels.
     private var challengeGeneration: Int = 0
 
     private struct PendingChallenge {
@@ -49,17 +49,13 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
 
     /// Resolves a Cloudflare anti-bot challenge by presenting the interactive solver sheet.
     ///
-    /// Concurrent requests are queued instead of cancelling each other. A batch refresh can hit
-    /// several protected hosts at once, and the previous implementation surfaced only the last
-    /// challenge while silently failing every other request.
+    /// Concurrent requests are queued instead of cancelling each other.
     @MainActor
     public func resolveChallenge(for url: URL) async -> Bool {
-        // Present the challenge URL (keeping the page path for HTML content so Turnstile triggers,
-        // or using origin for binary/API endpoints).
         let target = CloudflareHostPolicy.challengeURL(from: url)
         let host = target.host?.lowercased() ?? url.host?.lowercased() ?? ""
 
-        if isPresentingSolverSheet {
+        if isPresentingSolverSheet || isPreparingChallenge {
             return await withCheckedContinuation { continuation in
                 pendingChallenges.append(
                     PendingChallenge(url: target, host: host, continuation: continuation)
@@ -67,8 +63,31 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
             }
         }
 
+        // Guard the suspension window before `beginChallenge` so concurrent callers queue instead
+        // of racing through cookie cleanup and overwriting `activeContinuation`.
+        isPreparingChallenge = true
+        let prepGeneration = challengeGeneration
+        await purgeStaleClearanceCookies(forHost: host)
+
+        guard isPreparingChallenge, challengeGeneration == prepGeneration else {
+            return false
+        }
+
         return await withCheckedContinuation { continuation in
             beginChallenge(origin: target, host: host, continuation: continuation)
+        }
+    }
+
+    @MainActor
+    private func purgeStaleClearanceCookies(forHost host: String) async {
+        for cookie in HTTPCookieStorage.shared.cookies ?? [] where Self.isClearanceCookie(cookie, forHost: host) {
+            HTTPCookieStorage.shared.deleteCookie(cookie)
+        }
+
+        let store = WKWebsiteDataStore.default().httpCookieStore
+        let cookies = await store.allCookies()
+        for cookie in cookies where Self.isClearanceCookie(cookie, forHost: host) {
+            await store.delete(cookie)
         }
     }
 
@@ -78,24 +97,13 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
         host: String,
         continuation: CheckedContinuation<Bool, Never>
     ) {
+        isPreparingChallenge = false
         challengeGeneration += 1
         activeChallengeUrl = origin
         challengeHost = host
         statusMessage = "Solve the verification below, then tap Done."
         activeContinuation = continuation
         isPresentingSolverSheet = true
-
-        // Purge any stale/expired clearance cookies for this host so the poller does not
-        // falsely succeed on a dead session before the user even interacts.
-        WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            let store = WKWebsiteDataStore.default().httpCookieStore
-            for cookie in cookies where Self.isClearanceCookie(cookie, forHost: host) {
-                store.delete(cookie)
-            }
-        }
-        for cookie in HTTPCookieStorage.shared.cookies ?? [] where Self.isClearanceCookie(cookie, forHost: host) {
-            HTTPCookieStorage.shared.deleteCookie(cookie)
-        }
 
         // Poll the cookie store while the sheet is presented.
         pollTimer = Task { @MainActor [weak self] in
@@ -104,14 +112,13 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
                 guard let self = self, self.isPresentingSolverSheet else { return }
                 self.inspectChallengeStatus()
             }
-            // Timed out without clearance: resolve this caller and offer the next queued host.
             guard let self = self, self.isPresentingSolverSheet else { return }
             self.finishActiveChallenge(success: false)
         }
     }
 
     /// Returns the scheme://host origin of a URL, discarding path/query.
-    public static func originURL(from url: URL) -> URL? {
+    public nonisolated static func originURL(from url: URL) -> URL? {
         guard let scheme = url.scheme, let rawHost = url.host else { return nil }
         var components = URLComponents()
         components.scheme = scheme
@@ -121,9 +128,8 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
         return components.url
     }
 
-    /// Marks a host as having received a valid clearance cookie. Safe to call from background
-    /// extension queues; the set is guarded by a lock because WebKit callbacks are main-actor.
-    public func markHostVerified(_ host: String) {
+    /// Marks a host as having received a valid clearance cookie. Safe to call from any thread.
+    public nonisolated func markHostVerified(_ host: String) {
         let normalized = CloudflareHostPolicy.normalizedHost(host)
         guard !normalized.isEmpty else { return }
         verifiedHostsLock.lock()
@@ -132,12 +138,12 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
     }
 
     /// True when requests for this URL should be attempted through the WebKit transport.
-    public func shouldUseWebViewFetch(for url: URL) -> Bool {
+    public nonisolated func shouldUseWebViewFetch(for url: URL) -> Bool {
         guard let host = url.host else { return false }
         return isHostVerified(host)
     }
 
-    public func isHostVerified(_ host: String) -> Bool {
+    public nonisolated func isHostVerified(_ host: String) -> Bool {
         let normalized = CloudflareHostPolicy.normalizedHost(host)
         guard !normalized.isEmpty else { return false }
         verifiedHostsLock.lock()
@@ -146,7 +152,7 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
     }
 
     /// Used by tests and when the user explicitly clears web data.
-    public func clearVerifiedHosts() {
+    public nonisolated func clearVerifiedHosts() {
         verifiedHostsLock.lock()
         verifiedHosts.removeAll()
         verifiedHostsLock.unlock()
@@ -179,20 +185,6 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
 
     @MainActor
     public func handleNavigationFinished(webView: WKWebView) {
-        if let currentURL = webView.url {
-            let path = currentURL.path.lowercased()
-            let title = (webView.title ?? "").lowercased()
-            let isChallenged = path.contains("challenge-platform")
-                || title.contains("just a moment")
-                || title.contains("attention required")
-                || title.contains("checking your browser")
-
-            if !isChallenged && !title.isEmpty {
-                // Page successfully navigated to genuine content. Verify clearance cookie exists.
-                inspectChallengeStatus(forceCompletion: false)
-                return
-            }
-        }
         inspectChallengeStatus(forceCompletion: false)
     }
 
@@ -217,8 +209,8 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
 
     // MARK: - Cookie inspection
 
+    @MainActor
     public func inspectChallengeStatus(forceCompletion: Bool = false) {
-        // Capture the target host and session on the main actor; the callback runs on a WebKit queue.
         let host = challengeHost
         let generation = challengeGeneration
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
@@ -237,10 +229,8 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
     }
 
     /// A clearance cookie must be named `cf_clearance`, belong to the challenged host,
-    /// and not be expired.
-    /// `__cf_bm` is intentionally ignored: it is issued to every visitor and does not indicate
-    /// that the challenge was solved.
-    static func isClearanceCookie(_ cookie: HTTPCookie, forHost host: String) -> Bool {
+    /// and not be expired. `__cf_bm` is intentionally ignored.
+    nonisolated static func isClearanceCookie(_ cookie: HTTPCookie, forHost host: String) -> Bool {
         guard cookie.name == "cf_clearance" else { return false }
         if let expiresDate = cookie.expiresDate, expiresDate < Date() {
             return false
@@ -260,8 +250,6 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
 
         if success {
             markHostVerified(host)
-            // The cookie domain is the most reliable scope for replaying clearance. Mark it as
-            // well as the exact challenge host so subdomains (www., m., etc.) are covered.
             for cookie in clearanceCookies {
                 markHostVerified(cookie.domain)
             }
@@ -288,7 +276,7 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
     }
 
     /// Resolves queued requests that the newly verified host already covers, then presents the
-    /// next distinct host. Requests for the same host never make the user solve two sheets.
+    /// next distinct host.
     @MainActor
     private func startNextQueuedChallenge() {
         while let next = pendingChallenges.first {
@@ -297,7 +285,20 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
                 next.continuation.resume(returning: true)
                 continue
             }
-            beginChallenge(origin: next.url, host: next.host, continuation: next.continuation)
+            isPreparingChallenge = true
+            let prepGeneration = challengeGeneration
+            Task { @MainActor [weak self] in
+                guard let self else {
+                    next.continuation.resume(returning: false)
+                    return
+                }
+                await self.purgeStaleClearanceCookies(forHost: next.host)
+                guard self.isPreparingChallenge, self.challengeGeneration == prepGeneration else {
+                    next.continuation.resume(returning: false)
+                    return
+                }
+                self.beginChallenge(origin: next.url, host: next.host, continuation: next.continuation)
+            }
             return
         }
     }
@@ -306,6 +307,7 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
     private func cancelAllChallenges() {
         pollTimer?.cancel()
         pollTimer = nil
+        isPreparingChallenge = false
         challengeGeneration += 1
 
         let active = activeContinuation

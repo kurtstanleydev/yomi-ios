@@ -48,9 +48,10 @@ public final class ChapterRepository: Sendable {
 
                 if let existing = existingMap[chapter.url] {
                     record.id = existing.id
-                    record.read = existing.read
-                    record.bookmark = existing.bookmark
-                    record.last_page_read = existing.last_page_read
+                    record.read = existing.read || chapter.read
+                    record.bookmark = existing.bookmark || chapter.bookmark
+                    record.last_page_read = max(existing.last_page_read, chapter.lastPageRead)
+                    record.date_fetch = existing.date_fetch
                     try record.update(db)
                 } else {
                     try record.insert(db)
@@ -59,6 +60,50 @@ public final class ChapterRepository: Sendable {
             }
 
             return updatedDomainChapters
+        }
+    }
+
+    /// Atomically replaces all chapters for a manga (used during source migration to avoid duplicate stale chapters).
+    public func replaceChapters(_ freshChapters: [Chapter], forMangaId mangaId: Int64) async throws -> [Chapter] {
+        try await dbManager.write { db in
+            try db.execute(sql: "DELETE FROM chapters WHERE manga_id = ?", arguments: [mangaId])
+
+            var insertedChapters: [Chapter] = []
+            var seenUrls = Set<String>()
+
+            for chapter in freshChapters {
+                guard seenUrls.insert(chapter.url).inserted else { continue }
+                var record = ChapterRecord(chapter: chapter)
+                record.id = nil
+                record.manga_id = mangaId
+                try record.insert(db)
+                insertedChapters.append(record.toDomain())
+            }
+
+            return insertedChapters
+        }
+    }
+
+    /// Merges remote cloud progress for a chapter without regressing local reading progress.
+    @discardableResult
+    public func mergeRemoteProgress(chapterUrl: String, lastPageRead: Int, isRead: Bool) async throws -> Bool {
+        try await dbManager.write { db in
+            let matching = try ChapterRecord
+                .filter(Column("url") == chapterUrl)
+                .fetchAll(db)
+            var didUpdate = false
+            for var record in matching {
+                let nextPage = max(record.last_page_read, lastPageRead)
+                let nextRead = record.read || isRead
+                if nextPage != record.last_page_read || nextRead != record.read {
+                    record.last_page_read = nextPage
+                    record.read = nextRead
+                    record.last_modified_at = Date()
+                    try record.update(db)
+                    didUpdate = true
+                }
+            }
+            return didUpdate
         }
     }
 

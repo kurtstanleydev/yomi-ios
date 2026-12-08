@@ -19,14 +19,14 @@ enum MangaKatanaScraper {
                         type: 'select',
                         id: 'sort',
                         name: 'Sort By',
-                        values: ["Latest Update", "New Manga", "Manga Directory"],
+                        values: ["Manga Directory", "Latest Update", "New Manga"],
                         selectedIndex: 0
                     }
                 ];
             },
 
             getPopularManga: async function(page) {
-                const p = page || 1;
+                const p = Math.max(1, page || 1);
                 const url = (p <= 1) ? `${BASE_URL}/manga` : `${BASE_URL}/manga/page/${p}`;
                 const resp = await fetch(url, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
@@ -34,7 +34,7 @@ enum MangaKatanaScraper {
             },
 
             getLatestUpdates: async function(page) {
-                const p = page || 1;
+                const p = Math.max(1, page || 1);
                 const url = (p <= 1) ? `${BASE_URL}/latest` : `${BASE_URL}/latest/page/${p}`;
                 const resp = await fetch(url, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
@@ -46,34 +46,44 @@ enum MangaKatanaScraper {
                     page = filters;
                     filters = [];
                 }
-                const p = page || 1;
+                const p = Math.max(1, page || 1);
                 const trimmed = (query || "").trim();
 
                 if (trimmed.length > 0) {
-                    // MangaKatana delivers all search results in a single AJAX response
                     if (p > 1) {
                         return { mangas: [], hasNextPage: false };
                     }
+                    const bodyData = `s=${encodeURIComponent(trimmed)}&search_by=m_name`;
+                    const resp = await fetch(`${BASE_URL}/`, {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/x-www-form-urlencoded",
+                            "X-Requested-With": "XMLHttpRequest",
+                            "Referer": BASE_URL + "/"
+                        },
+                        body: bodyData
+                    });
+                    const html = await resp.text();
+                    return this.parseSearchResults(html);
+                }
 
-                    try {
-                        const bodyData = `s=${encodeURIComponent(trimmed)}&search_by=m_name`;
-                        const resp = await fetch(`${BASE_URL}/`, {
-                            method: "POST",
-                            headers: {
-                                "Content-Type": "application/x-www-form-urlencoded",
-                                "X-Requested-With": "XMLHttpRequest",
-                                "Referer": BASE_URL + "/"
-                            },
-                            body: bodyData
-                        });
-                        const html = await resp.text();
-                        return this.parseSearchResults(html);
-                    } catch(e) {
-                        return { mangas: [], hasNextPage: false };
+                // Respect Sort filter when browsing without a query
+                if (Array.isArray(filters)) {
+                    for (const f of filters) {
+                        if (f.id === "sort" && f.selectedIndex > 0 && f.values && f.values[f.selectedIndex]) {
+                            const val = f.values[f.selectedIndex];
+                            if (val === "Latest Update") {
+                                return this.getLatestUpdates(p);
+                            } else if (val === "New Manga") {
+                                const url = (p <= 1) ? `${BASE_URL}/new-manga` : `${BASE_URL}/new-manga/page/${p}`;
+                                const resp = await fetch(url, { headers: { "Referer": BASE_URL + "/" } });
+                                const html = await resp.text();
+                                return this.parseMangaList(html);
+                            }
+                        }
                     }
                 }
 
-                // If no search query, fall back to directory pagination
                 return this.getPopularManga(p);
             },
 
@@ -97,8 +107,8 @@ enum MangaKatanaScraper {
                     title = title.replace(/\\[Cover\\]/gi, "").trim();
                     if (!title) continue;
 
-                    let thumb = __yomi_attr(item, "img", "src") ||
-                                __yomi_attr(item, "img", "data-src");
+                    let thumb = __yomi_attr(item, "img", "data-src") ||
+                                __yomi_attr(item, "img", "src");
                     if (thumb && !thumb.startsWith("http")) {
                         thumb = `${BASE_URL}${thumb.startsWith('/') ? '' : '/'}${thumb}`;
                     }
@@ -110,7 +120,10 @@ enum MangaKatanaScraper {
             },
 
             parseMangaList: function(html) {
-                const items = __yomi_selectAll(html, "#book_list .item, .uk-grid .item, .item");
+                let items = __yomi_selectAll(html, "#book_list .item");
+                if (!items || items.length === 0) {
+                    items = __yomi_selectAll(html, ".uk-grid .item, .item");
+                }
                 const mangas = [];
                 const seen = new Set();
 
@@ -118,7 +131,7 @@ enum MangaKatanaScraper {
                     let link = __yomi_attr(item, "h3.title a", "href") ||
                                __yomi_attr(item, "a[href*='/manga/']", "href") ||
                                __yomi_attr(item, "a", "href");
-                    if (!link || link.includes("/chapter") || link.endsWith("/manga") || seen.has(link)) continue;
+                    if (!link || link.includes("/chapter") || link.match(/\\/c\\d+/) || link.endsWith("/manga") || seen.has(link)) continue;
                     if (!link.startsWith("http")) {
                         link = `${BASE_URL}${link.startsWith('/') ? '' : '/'}${link}`;
                     }
@@ -131,9 +144,10 @@ enum MangaKatanaScraper {
                     title = title.replace(/\\[Cover\\]/gi, "").trim();
                     if (!title) continue;
 
-                    let thumb = __yomi_attr(item, "picture source", "srcset") ||
-                                __yomi_attr(item, "img", "data-src") ||
-                                __yomi_attr(item, "img", "src");
+                    // Prefer concrete <img> src/data-src over <picture><source srcset> (avoids AVIF/multi-descriptor strings)
+                    let thumb = __yomi_attr(item, "img", "data-src") ||
+                                __yomi_attr(item, "img", "src") ||
+                                (__yomi_attr(item, "picture source[type='image/webp']", "srcset") || "").split(/\\s+/)[0];
                     if (thumb && !thumb.startsWith("http")) {
                         thumb = `${BASE_URL}${thumb.startsWith('/') ? '' : '/'}${thumb}`;
                     }
@@ -144,51 +158,75 @@ enum MangaKatanaScraper {
                 return { mangas: mangas, hasNextPage: mangas.length >= 20 };
             },
 
-            getMangaDetails: async function(url) {
-                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
-                const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
-                const html = await resp.text();
-
+            parseMangaDetails: function(html) {
                 const title = __yomi_text(html, "h1.heading, h1") || "Manga";
-                const desc = __yomi_text(html, ".summary, .description, p.description") || "";
-                let thumb = __yomi_attr(html, ".cover img, .media .wrap_img img", "src") ||
-                            __yomi_attr(html, ".cover img, .media .wrap_img img", "data-src");
+                let desc = __yomi_text(html, ".summary p") || __yomi_text(html, ".summary, .description, p.description") || "";
+                desc = desc.replace(/^Description\\s*/i, "").trim();
+
+                const author = (__yomi_text(html, "a.author, .author") || "").trim();
+                const genreEls = __yomi_selectAll(html, ".genres a");
+                const genres = [];
+                for (const el of genreEls) {
+                    const g = (__yomi_text(el, "") || "").trim();
+                    if (g && !genres.includes(g)) genres.push(g);
+                }
+
+                let thumb = __yomi_attr(html, ".cover img, .media .wrap_img img", "data-src") ||
+                            __yomi_attr(html, ".cover img, .media .wrap_img img", "src");
                 if (thumb && !thumb.startsWith("http")) {
                     thumb = `${BASE_URL}${thumb.startsWith('/') ? '' : '/'}${thumb}`;
                 }
 
                 let status = 1;
-                const statusText = __yomi_text(html, ".status, .meta");
-                if (statusText && statusText.toLowerCase().includes("completed")) {
+                const statusText = (__yomi_text(html, ".value.status, .status, .meta") || "").toLowerCase();
+                if (statusText.includes("completed")) {
                     status = 2;
                 }
 
                 return {
                     title: title.trim(),
-                    description: desc.trim(),
+                    author: author,
+                    description: desc,
+                    genres: genres,
                     thumbnailUrl: thumb || "",
                     status: status
                 };
             },
 
-            getChapterList: async function(url) {
+            getMangaDetails: async function(url) {
                 const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
+                return this.parseMangaDetails(html);
+            },
 
-                const links = __yomi_selectAll(html, ".chapters .chapter a, .uk-table tr .chapter a, tr .chapter a, a[href*='/c']");
+            parseChapterList: function(html, mangaUrl) {
+                // Scope strictly to the manga's own chapter table first so sidebar/related manga
+                // chapters (e.g. Boruto on Naruto's page) never pollute the chapter list.
+                let links = __yomi_selectAll(html, ".chapters .chapter a");
+                if (!links || links.length === 0) {
+                    links = __yomi_selectAll(html, ".uk-table tr .chapter a, tr .chapter a");
+                }
+
+                let mangaSlug = "";
+                const slugMatch = (mangaUrl || "").match(/\\/manga\\/([^\\/\\?#]+)/);
+                if (slugMatch && slugMatch[1]) {
+                    mangaSlug = `/manga/${slugMatch[1]}/`;
+                }
+
                 const chapters = [];
                 const seen = new Set();
 
                 for (let idx = 0; idx < links.length; idx++) {
                     const el = links[idx];
                     let chUrl = __yomi_attr(el, "", "href");
-                    if (!chUrl || seen.has(chUrl)) continue;
+                    if (!chUrl) continue;
                     if (!chUrl.startsWith("http")) {
                         chUrl = `${BASE_URL}${chUrl.startsWith('/') ? '' : '/'}${chUrl}`;
                     }
-                    // Filter out non-chapter links
                     if (!chUrl.match(/\\/c\\d+/)) continue;
+                    if (mangaSlug && !chUrl.includes(mangaSlug)) continue;
+                    if (seen.has(chUrl)) continue;
                     seen.add(chUrl);
 
                     const name = __yomi_text(el, "") || `Chapter ${links.length - idx}`;
@@ -206,12 +244,19 @@ enum MangaKatanaScraper {
                 return chapters;
             },
 
+            getChapterList: async function(url) {
+                const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
+                const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
+                const html = await resp.text();
+                return this.parseChapterList(html, fullUrl);
+            },
+
             getPageList: async function(url) {
                 const fullUrl = url.startsWith("http") ? url : `${BASE_URL}${url.startsWith('/') ? '' : '/'}${url}`;
                 const resp = await fetch(fullUrl, { headers: { "Referer": BASE_URL + "/" } });
                 const html = await resp.text();
 
-                // 1. Primary: Extract thzq JS image array (contains all pages)
+                // 1. Primary: Extract thzq JS image array
                 const thzqMatch = html.match(/var\\s+thzq\\s*=\\s*\\[(.*?)\\];/s);
                 if (thzqMatch && thzqMatch[1]) {
                     const raw = thzqMatch[1];
@@ -224,7 +269,7 @@ enum MangaKatanaScraper {
                     }
                 }
 
-                // 2. Secondary fallback: Extract ytaw or any array with token image URLs
+                // 2. Secondary fallback: Extract ytaw or any JS array with token image URLs
                 const arrayMatch = html.match(/var\\s+(?:ytaw|[a-zA-Z0-9_]+)\\s*=\\s*\\[(.*?)\\];/s);
                 if (arrayMatch && arrayMatch[1]) {
                     const raw = arrayMatch[1];

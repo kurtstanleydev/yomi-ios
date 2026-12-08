@@ -34,6 +34,8 @@ public struct ReaderContainerView: View {
     @State private var pageLoadGeneration: Int = 0
     @State private var pageLoadTask: Task<Void, Never>?
     @State private var completedChapterID: Int64?
+    @State private var hasInitialized: Bool = false
+    @State private var boundaryNotice: String?
 
     private let chapterRepo = ChapterRepository()
     private let trackRepo = TrackRepository()
@@ -69,6 +71,8 @@ public struct ReaderContainerView: View {
         readerContent
             .statusBarHidden(!isHUDVisible)
             .onAppear {
+                guard !hasInitialized else { return }
+                hasInitialized = true
                 loadChapters()
                 loadPages()
             }
@@ -78,10 +82,16 @@ public struct ReaderContainerView: View {
             .onChange(of: currentPage) { _, newPage in
                 handlePageChanged(to: newPage)
             }
+            .task(id: boundaryNotice) {
+                guard boundaryNotice != nil else { return }
+                try? await Task.sleep(nanoseconds: 1_800_000_000)
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeOut(duration: 0.2)) { boundaryNotice = nil }
+            }
     }
 
-    /// Persist reader preferences at the point of change instead of stacking seven `onChange`
-    /// modifiers on the body (which made Swift's type checker time out on complex reader views).
+    // MARK: - Persisted Preferences
+
     private var viewerPreference: Binding<MangaViewer> {
         Binding(
             get: { self.viewer },
@@ -117,13 +127,25 @@ public struct ReaderContainerView: View {
         )
     }
 
+    private var hasNextChapter: Bool {
+        guard let idx = allChapters.firstIndex(where: { $0.id == chapter.id || $0.url == chapter.url }) else {
+            return false
+        }
+        return idx > 0
+    }
+
+    // MARK: - Content
+
     @ViewBuilder
     private var readerContent: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
             if isLoading {
-                ReaderLoadingStateView(chapterTitle: chapter.displayTitle)
+                ReaderLoadingStateView(
+                    chapterTitle: chapter.displayTitle,
+                    onClose: { dismiss() }
+                )
             } else if !pages.isEmpty {
                 readerSurface
                 readerOverlay
@@ -131,18 +153,34 @@ public struct ReaderContainerView: View {
                 ReaderEmptyStateView(
                     chapterTitle: chapter.displayTitle,
                     errorMessage: errorMessage,
-                    isMangaDexSource: manga.sourceId == MangaDexSource.sourceId,
+                    isMangaDexSource: (migratedManga?.sourceId ?? manga.sourceId) == MangaDexSource.sourceId,
+                    hasNextChapter: hasNextChapter,
                     onRetry: { loadPages() },
                     onNextChapter: { goToNextChapter() },
                     onSwitchSource: { switchSourceToMangaPill() },
                     onClose: { dismiss() }
                 )
             }
+
+            if let boundaryNotice {
+                VStack {
+                    Spacer()
+                    Text(boundaryNotice)
+                        .font(YomiFont.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 9)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.5))
+                        .padding(.bottom, 120)
+                }
+                .allowsHitTesting(false)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+            }
         }
     }
 
-    /// `.defaultViewer` means "use this title's saved layout", not the reader controller's
-    /// internal vertical fallback. Resolve it before handing the mode to UIKit.
     private var effectiveViewer: MangaViewer {
         guard viewer == .defaultViewer else { return viewer }
         return manga.viewer == .defaultViewer ? .vertical : manga.viewer
@@ -151,6 +189,7 @@ public struct ReaderContainerView: View {
     private var readerSurface: some View {
         ReaderBridgeView(
             pages: pages,
+            loadGeneration: pageLoadGeneration,
             source: sourceOverride ?? localSource ?? extensionManager.getSource(id: manga.sourceId),
             viewer: effectiveViewer,
             isAutocropEnabled: isAutocropEnabled,
@@ -159,14 +198,10 @@ public struct ReaderContainerView: View {
             tapZoneLayout: tapZoneLayout,
             currentPageIndex: $currentPage,
             onToggleHUD: {
-                withAnimation { isHUDVisible.toggle() }
+                withAnimation(.easeInOut(duration: 0.18)) { isHUDVisible.toggle() }
             },
-            onRequestNextChapter: {
-                goToNextChapter()
-            },
-            onRequestPreviousChapter: {
-                goToPreviousChapter()
-            }
+            onRequestNextChapter: { goToNextChapter() },
+            onRequestPreviousChapter: { goToPreviousChapter() }
         )
         .ignoresSafeArea()
     }
@@ -174,7 +209,7 @@ public struct ReaderContainerView: View {
     private var readerOverlay: some View {
         ReaderOverlayView(
             chapterTitle: chapter.displayTitle,
-            mangaTitle: manga.title,
+            mangaTitle: migratedManga?.title ?? manga.title,
             currentPage: $currentPage,
             totalPages: pages.count,
             isHUDVisible: $isHUDVisible,
@@ -186,41 +221,23 @@ public struct ReaderContainerView: View {
             isBookmarked: $isBookmarked,
             chapters: allChapters,
             currentChapterId: chapter.id,
-            onSelectChapter: { selected in
-                selectChapter(selected)
-            },
-            onToggleBookmark: {
-                toggleBookmark()
-            },
-            onDismiss: {
-                dismiss()
-            },
-            onNextChapter: {
-                goToNextChapter()
-            },
-            onPreviousChapter: {
-                goToPreviousChapter()
-            }
+            onSelectChapter: { selectChapter($0) },
+            onToggleBookmark: { toggleBookmark() },
+            onDismiss: { dismiss() },
+            onNextChapter: { goToNextChapter() },
+            onPreviousChapter: { goToPreviousChapter() }
         )
     }
 
-
+    // MARK: - Page & Chapter Loading
 
     private func loadPages() {
         pageLoadTask?.cancel()
         pageLoadGeneration += 1
         let generation = pageLoadGeneration
-        var requestedChapter = chapter
-        if requestedChapter.url.contains("mangakakalot") || requestedChapter.url.contains("mangakakalove") {
-            requestedChapter.url = requestedChapter.url
-                .replacingOccurrences(of: "://www.mangakakalot.com", with: "://www.mangakakalove.com")
-                .replacingOccurrences(of: "://mangakakalot.com", with: "://www.mangakakalove.com")
-                .replacingOccurrences(of: "://www.mangakakalot.gg", with: "://www.mangakakalove.com")
-                .replacingOccurrences(of: "://mangakakalot.gg", with: "://www.mangakakalove.com")
-            if requestedChapter.url.contains("mangakakalove.com/chapter/") {
-                requestedChapter.url = requestedChapter.url.replacingOccurrences(of: "mangakakalove.com/chapter/", with: "mangakakalove.com/manga/")
-            }
-        }
+        let originalUrl = chapter.url
+        let requestedChapter = ReaderSessionHelper.canonicalizedChapter(chapter)
+        let activeManga = migratedManga ?? manga
 
         isLoading = true
         localSource = nil
@@ -228,36 +245,40 @@ public struct ReaderContainerView: View {
         errorMessage = nil
 
         pageLoadTask = Task { @MainActor in
-            func isCurrent() -> Bool {
+            @MainActor func isCurrent() -> Bool {
                 generation == pageLoadGeneration
                     && !Task.isCancelled
-                    && (chapter.id == requestedChapter.id || chapter.url == requestedChapter.url)
+                    && (chapter.id == requestedChapter.id || chapter.url == originalUrl)
             }
 
-            // Check if a downloaded .cbz archive exists.
-            if let chId = requestedChapter.id, let mId = manga.id,
-               let cbzURL = downloadManager.getDownloadedCBZURL(chapterId: chId, mangaId: mId),
-               FileManager.default.fileExists(atPath: cbzURL.path) {
-                if let local = try? LocalCBZSource(archiveURL: cbzURL), !local.pages.isEmpty {
-                    guard isCurrent() else { return }
-                    self.localSource = local
-                    self.pages = local.pages
-                    self.currentPage = max(0, min(requestedChapter.lastPageRead, local.pages.count - 1))
-                    self.errorMessage = nil
-                    self.isLoading = false
-                    self.handlePageChanged(to: self.currentPage)
-                    return
-                }
+            if let cbzURL = ReaderSessionHelper.resolveLocalCBZURL(
+                manga: activeManga,
+                chapter: requestedChapter,
+                downloadManager: downloadManager
+            ), let local = try? LocalCBZSource(archiveURL: cbzURL), !local.pages.isEmpty {
+                guard isCurrent() else { return }
+                self.localSource = local
+                self.pages = local.pages
+                self.currentPage = ReaderSessionHelper.initialPageIndex(
+                    for: requestedChapter,
+                    pageCount: local.pages.count
+                )
+                self.errorMessage = nil
+                self.isLoading = false
+                self.handlePageChanged(to: self.currentPage)
+                return
             }
 
-            // Fetch remote pages from the source.
             do {
-                if let src = sourceOverride ?? extensionManager.getSource(id: manga.sourceId) {
+                if let src = sourceOverride ?? extensionManager.getSource(id: activeManga.sourceId) {
                     let fetchedPages = try await src.getPageList(chapter: requestedChapter)
                     guard isCurrent() else { return }
                     if !fetchedPages.isEmpty {
                         self.pages = fetchedPages
-                        self.currentPage = max(0, min(requestedChapter.lastPageRead, fetchedPages.count - 1))
+                        self.currentPage = ReaderSessionHelper.initialPageIndex(
+                            for: requestedChapter,
+                            pageCount: fetchedPages.count
+                        )
                         self.errorMessage = nil
                     } else {
                         self.pages = []
@@ -266,7 +287,7 @@ public struct ReaderContainerView: View {
                 } else {
                     guard isCurrent() else { return }
                     self.pages = []
-                    self.errorMessage = "Source not found."
+                    self.errorMessage = "Source not found or uninstalled."
                 }
             } catch {
                 guard isCurrent() else { return }
@@ -279,55 +300,56 @@ public struct ReaderContainerView: View {
     }
 
     private func handlePageChanged(to newPage: Int) {
-        // `selectChapter` resets the page to zero before the next page list exists. Without this
-        // guard that reset looked like "finished page 0" and marked the new chapter read.
         guard !isLoading, !pages.isEmpty, let chId = chapter.id else { return }
         let isComplete = newPage >= pages.count - 1
+        let effectiveRead = chapter.read || isComplete
+
         if isComplete {
             guard completedChapterID != chId else { return }
             completedChapterID = chId
+            chapter.read = true
+            if let idx = allChapters.firstIndex(where: { $0.id == chId }) {
+                allChapters[idx].read = true
+                allChapters[idx].lastPageRead = newPage
+            }
+        } else {
+            chapter.lastPageRead = newPage
+            if let idx = allChapters.firstIndex(where: { $0.id == chId }) {
+                allChapters[idx].lastPageRead = newPage
+            }
         }
 
-        // Snapshot the current chapter: progress writes happen after awaits, and the user can
-        // switch chapters while they are in flight.
         let chapterUrl = chapter.url
         let chapterNumber = chapter.chapterNumber
         let mangaUrl = migratedManga?.url ?? manga.url
+        let mangaId = manga.id
 
         Task {
-            if !privacyManager.isIncognitoMode {
-                try? await chapterRepo.updateProgress(chapterId: chId, lastPageRead: newPage, isRead: isComplete)
-                cloudSync.recordProgress(mangaUrl: mangaUrl, chapterUrl: chapterUrl, page: newPage, isRead: isComplete)
+            guard !privacyManager.isIncognitoMode else { return }
+            try? await chapterRepo.updateProgress(
+                chapterId: chId,
+                lastPageRead: newPage,
+                isRead: effectiveRead
+            )
+            cloudSync.recordProgress(
+                mangaUrl: mangaUrl,
+                chapterUrl: chapterUrl,
+                page: newPage,
+                isRead: effectiveRead
+            )
 
-                if isComplete, chapter.id == chId {
-                    autoDownloadNextChapter(completedChapterId: chId)
-                }
-
-                // Sync the linked AniList entry rather than guessing a media ID from the chapter number.
-                if isComplete,
-                   AniListClient.shared.isLoggedIn,
-                   chapterNumber.isFinite,
-                   let mangaId = manga.id,
-                   let track = try? await trackRepo.getTrack(
-                       mangaId: mangaId,
-                       syncId: TrackerServiceType.aniList.rawValue
-                   ) {
-                    let progress = max(track.lastChapterRead, chapterNumber)
-                    do {
-                        try await AniListClient.shared.updateProgress(
-                            mediaId: track.remoteId,
-                            chapterProgress: Int(progress),
-                            status: track.status,
-                            score: track.score
-                        )
-                        // Keep the locally linked track in step so the detail screen and manual
-                        // sync show the same progress that was pushed to AniList.
-                        var updated = track
-                        updated.lastChapterRead = progress
-                        _ = try? await trackRepo.upsertTrack(updated)
-                    } catch {
-                        print("[Reader] AniList progress sync failed: \(error)")
+            if isComplete {
+                await MainActor.run {
+                    if chapter.id == chId {
+                        autoDownloadNextChapter(completedChapterId: chId)
                     }
+                }
+                if let mangaId {
+                    await ReaderSessionHelper.syncAniListIfLinked(
+                        mangaId: mangaId,
+                        chapterNumber: chapterNumber,
+                        trackRepo: trackRepo
+                    )
                 }
             }
         }
@@ -344,12 +366,13 @@ public struct ReaderContainerView: View {
         }
     }
 
-    /// Honors Settings → Downloads → "Auto-download next chapter" when a chapter is finished.
+    /// Honors Settings -> Downloads -> "Auto-download next chapter" using the remote source (never a local CBZ).
     private func autoDownloadNextChapter(completedChapterId: Int64) {
+        let activeManga = migratedManga ?? manga
         guard chapter.id == completedChapterId,
               UserDefaults.standard.bool(forKey: "yomi.download.autoNext"),
-              let mangaId = manga.id,
-              let source = sourceOverride ?? localSource ?? extensionManager.getSource(id: manga.sourceId),
+              let mangaId = activeManga.id,
+              let source = sourceOverride ?? extensionManager.getSource(id: activeManga.sourceId),
               let index = allChapters.firstIndex(where: { $0.id == chapter.id || $0.url == chapter.url }),
               index > 0 else {
             return
@@ -361,8 +384,10 @@ public struct ReaderContainerView: View {
               !downloadManager.isChapterDownloaded(chapterId: chapterId, mangaId: mangaId) else {
             return
         }
-        downloadManager.enqueue(manga: migratedManga ?? manga, chapters: [nextChapter], source: source)
+        downloadManager.enqueue(manga: activeManga, chapters: [nextChapter], source: source)
     }
+
+    // MARK: - Chapter Navigation & Actions
 
     private func selectChapter(_ selected: Chapter) {
         chapter = selected
@@ -390,59 +415,54 @@ public struct ReaderContainerView: View {
     }
 
     private func goToNextChapter() {
-        if allChapters.isEmpty {
-            loadChapters()
-            return
-        }
-        guard let currentIdx = allChapters.firstIndex(where: { $0.id == chapter.id || $0.url == chapter.url }),
-              currentIdx > 0 else { return }
-        selectChapter(allChapters[currentIdx - 1])
+        navigateChapter(delta: -1, boundaryText: "You are on the latest chapter")
     }
 
     private func goToPreviousChapter() {
-        if allChapters.isEmpty {
-            loadChapters()
-            return
+        navigateChapter(delta: 1, boundaryText: "You are on the first chapter")
+    }
+
+    private func navigateChapter(delta: Int, boundaryText: String) {
+        Task { @MainActor in
+            if allChapters.isEmpty, let mangaId = manga.id {
+                allChapters = (try? await chapterRepo.getChapters(forMangaId: mangaId)) ?? []
+            }
+            guard let currentIdx = allChapters.firstIndex(where: { $0.id == chapter.id || $0.url == chapter.url }) else {
+                return
+            }
+            let targetIdx = currentIdx + delta
+            guard allChapters.indices.contains(targetIdx) else {
+                withAnimation(.easeOut(duration: 0.18)) { boundaryNotice = boundaryText }
+                return
+            }
+            selectChapter(allChapters[targetIdx])
         }
-        guard let currentIdx = allChapters.firstIndex(where: { $0.id == chapter.id || $0.url == chapter.url }),
-              currentIdx < allChapters.count - 1 else { return }
-        selectChapter(allChapters[currentIdx + 1])
     }
 
     private func switchSourceToMangaPill() {
         isLoading = true
+        let snapshotChapter = chapter
         Task {
             do {
-                let pillSource = MangaPillSource()
-                let results = try await pillSource.searchManga(query: manga.title, filters: [], page: 1)
-                let normalizedTitle = manga.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let exactMatch = results.mangas.first {
-                    $0.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == normalizedTitle
-                }
-                if let target = exactMatch ?? results.mangas.first {
-                    let tool = SourceMigrationTool(mangaRepo: MangaRepository(), chapterRepo: chapterRepo)
-                    _ = try await tool.migrate(manga: manga, toTarget: target, targetSource: pillSource)
-
-                    if let mangaId = manga.id,
-                       let newChapters = try? await chapterRepo.getChapters(forMangaId: mangaId),
-                       let firstCh = newChapters.first(where: { !$0.read }) ?? newChapters.first {
-                        await MainActor.run {
-                            var migrated = target
-                            migrated.id = manga.id
-                            self.migratedManga = migrated
-                            self.sourceOverride = pillSource
-                            self.allChapters = newChapters
-                            self.chapter = firstCh
-                            self.isBookmarked = firstCh.bookmark
-                            self.completedChapterID = nil
-                            self.currentPage = 0
-                            self.loadPages()
-                        }
-                        return
+                if let outcome = try await ReaderSessionHelper.migrateToMangaPill(
+                    manga: manga,
+                    currentChapter: snapshotChapter,
+                    chapterRepo: chapterRepo
+                ) {
+                    await MainActor.run {
+                        self.migratedManga = outcome.migratedManga
+                        self.sourceOverride = outcome.source
+                        self.allChapters = outcome.chapters
+                        self.chapter = outcome.targetChapter
+                        self.isBookmarked = outcome.targetChapter.bookmark
+                        self.completedChapterID = nil
+                        self.currentPage = 0
+                        self.loadPages()
                     }
+                    return
                 }
                 await MainActor.run {
-                    self.errorMessage = "Could not locate matching manga on MangaPill. Please search in Browse."
+                    self.errorMessage = "Could not locate matching manga on MangaPill. Try searching in Sources."
                     self.isLoading = false
                 }
             } catch {

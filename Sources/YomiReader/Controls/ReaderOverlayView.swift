@@ -313,7 +313,7 @@ public struct ReaderOverlayView: View {
 // MARK: - Palette
 
 enum ReaderPalette {
-    static let background = Color(red: 0.016, green: 0.016, blue: 0.024)
+    static let background = Color.black
     static let surface = Color(red: 0.075, green: 0.075, blue: 0.095)
     static let violet = Color(red: 0.486, green: 0.361, blue: 0.988)
     static let violetBright = Color(red: 0.60, green: 0.49, blue: 1.0)

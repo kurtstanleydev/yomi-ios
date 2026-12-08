@@ -13,18 +13,13 @@ public final class ExtensionManager: @unchecked Sendable {
         reloadInstalledSources()
     }
 
-    /// Reloads all installed sources from disk and registers the built-in MangaDex source.
+    /// Reloads all installed sources from disk and registers the built-in native connectors.
     public func reloadInstalledSources() {
-        var sources: [any SourceProtocol] = []
+        var sources: [any SourceProtocol] = [
+            MangaPillSource(),
+            MangaDexSource()
+        ]
 
-        // Register default native connectors: MangaPill (mainstream catalog) and MangaDex
-        let mangaPill = MangaPillSource()
-        sources.append(mangaPill)
-
-        let mangaDex = MangaDexSource()
-        sources.append(mangaDex)
-
-        // Read dynamic JavaScript extensions from Application Support
         do {
             let fileManager = FileManager.default
             let appSupport = try fileManager.url(
@@ -39,6 +34,7 @@ public final class ExtensionManager: @unchecked Sendable {
                 let fileURLs = try fileManager.contentsOfDirectory(at: extDir, includingPropertiesForKeys: nil)
                 let jsFiles = fileURLs.filter { $0.pathExtension == "js" }
 
+                var loadedJS: [JSExtension] = []
                 for jsURL in jsFiles {
                     let sourceIdString = jsURL.deletingPathExtension().lastPathComponent
                     let metaURL = extDir.appendingPathComponent("\(sourceIdString).json")
@@ -50,29 +46,11 @@ public final class ExtensionManager: @unchecked Sendable {
                         continue
                     }
 
-                    var updatedManifest = manifest
-                    let nameLower = manifest.name.lowercased()
-                    let baseLower = manifest.baseUrl.lowercased()
+                    let updatedManifest = Self.canonicalizeManifest(manifest, metaURL: metaURL)
 
-                    // Canonicalize mirror domains
-                    if baseLower.contains("mangakakalot") || nameLower.contains("mangakakalot") {
-                        if updatedManifest.baseUrl != "https://www.mangakakalove.com" {
-                            updatedManifest.baseUrl = "https://www.mangakakalove.com"
-                            if let updatedData = try? JSONEncoder().encode(updatedManifest) {
-                                try? updatedData.write(to: metaURL, options: .atomic)
-                            }
-                        }
-                    } else if baseLower.contains("mangakatana") || nameLower.contains("mangakatana") {
-                        if updatedManifest.baseUrl != "https://mangakatana.com" {
-                            updatedManifest.baseUrl = "https://mangakatana.com"
-                            if let updatedData = try? JSONEncoder().encode(updatedManifest) {
-                                try? updatedData.write(to: metaURL, options: .atomic)
-                            }
-                        }
-                    }
-
-                    // Self-heal and auto-upgrade generated scrapers to latest engine definitions
-                    if scriptContent.contains("const Extension =") || scriptContent.contains("const BASE_URL =") {
+                    // Only auto-upgrade scripts that were produced by Yomi's own ScraperScriptGenerator.
+                    // Never overwrite custom third-party .js extension scripts downloaded by the user.
+                    if ScraperScriptGenerator.isGeneratedScript(scriptContent) {
                         let pkg = RemoteExtensionPackage(
                             id: updatedManifest.id,
                             name: updatedManifest.name,
@@ -89,15 +67,36 @@ public final class ExtensionManager: @unchecked Sendable {
                         }
                     }
 
-                    let jsExtension = JSExtension(manifest: updatedManifest, scriptContent: scriptContent)
-                    sources.append(jsExtension)
+                    loadedJS.append(JSExtension(manifest: updatedManifest, scriptContent: scriptContent))
                 }
+
+                loadedJS.sort { $0.manifest.name.localizedCaseInsensitiveCompare($1.manifest.name) == .orderedAscending }
+                sources.append(contentsOf: loadedJS)
             }
         } catch {
             print("[ExtensionManager] Failed to read local extensions directory: \(error)")
         }
 
         self.installedSources = sources
+    }
+
+    private static func canonicalizeManifest(_ manifest: SourceManifest, metaURL: URL) -> SourceManifest {
+        var updated = manifest
+        let nameLower = manifest.name.lowercased()
+        let baseLower = manifest.baseUrl.lowercased()
+
+        if baseLower.contains("mangakakalot") || baseLower.contains("mangagoku") || nameLower.contains("mangakakalot") {
+            updated.baseUrl = "https://www.mangakakalove.com"
+        } else if baseLower.contains("mangakatana") || nameLower.contains("mangakatana") {
+            updated.baseUrl = "https://mangakatana.com"
+        } else if baseLower.contains("asuracomic.net") {
+            updated.baseUrl = "https://asurascans.com"
+        }
+
+        if updated.baseUrl != manifest.baseUrl, let updatedData = try? JSONEncoder().encode(updated) {
+            try? updatedData.write(to: metaURL, options: .atomic)
+        }
+        return updated
     }
 
     /// Finds a source by its unique 64-bit integer ID.

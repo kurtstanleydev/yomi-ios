@@ -50,20 +50,49 @@ public final class MangaRepository: Sendable {
         }
     }
 
-    /// Inserts or updates a manga entry, preserving local library state if existing.
+    /// Inserts or updates a manga entry, preserving local library state and customizations if existing.
     @discardableResult
     public func upsert(_ manga: Manga) async throws -> Manga {
         try await dbManager.write { db in
             var record = MangaRecord(manga: manga)
-            if let existing = try MangaRecord
+            let existingBySource = try MangaRecord
                 .filter(Column("source_id") == manga.sourceId && Column("url") == manga.url)
-                .fetchOne(db) {
+                .fetchOne(db)
+            let existingById: MangaRecord? = if existingBySource == nil, let existingId = manga.id {
+                try MangaRecord.fetchOne(db, key: existingId)
+            } else {
+                nil
+            }
+
+            if let existing = existingBySource ?? existingById {
                 record.id = existing.id
-                // Preserve user-controlled properties unless explicitly changing
+                // Preserve user-controlled library state and customizations across refreshes/migrations
                 if !manga.inLibrary && existing.in_library {
                     record.in_library = existing.in_library
+                }
+                if existing.in_library {
+                    record.date_added = existing.date_added
+                }
+                if manga.customThumbnailUrl == nil {
                     record.custom_thumbnail_url = existing.custom_thumbnail_url
+                }
+                if manga.viewer == .defaultViewer && existing.viewer != MangaViewer.defaultViewer.rawValue {
                     record.viewer = existing.viewer
+                }
+                if record.author == nil || record.author?.isEmpty == true {
+                    record.author = existing.author
+                }
+                if record.artist == nil || record.artist?.isEmpty == true {
+                    record.artist = existing.artist
+                }
+                if record.description == nil || record.description?.isEmpty == true {
+                    record.description = existing.description
+                }
+                if record.thumbnail_url == nil || record.thumbnail_url?.isEmpty == true {
+                    record.thumbnail_url = existing.thumbnail_url
+                }
+                if manga.genres.isEmpty && existing.genres != "[]" {
+                    record.genres = existing.genres
                 }
                 try record.update(db)
             } else {
@@ -93,18 +122,28 @@ public final class MangaRepository: Sendable {
         }
     }
 
+    /// Builds a safe SQLite FTS5 prefix query that escapes punctuation and FTS operators.
+    public static func buildFTSQuery(from rawQuery: String) -> String? {
+        let tokens = rawQuery
+            .components(separatedBy: .whitespacesAndNewlines)
+            .map { token -> String in
+                token
+                    .replacingOccurrences(of: "\"", with: "")
+                    .replacingOccurrences(of: "*", with: "")
+                    .trimmingCharacters(in: .controlCharacters)
+            }
+            .filter { !$0.isEmpty }
+            .map { "\"\($0)\"*" }
+
+        guard !tokens.isEmpty else { return nil }
+        return tokens.joined(separator: " ")
+    }
+
     /// Performs instantaneous full-text search across titles, authors, and descriptions via FTS5.
     public func searchFTS(query: String) async throws -> [Manga] {
-        guard !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let sanitized = Self.buildFTSQuery(from: query) else {
             return try await getLibraryMangas()
         }
-
-        // Prepare FTS5 prefix query (e.g. "one piece" -> "one* piece*")
-        let sanitized = query
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .map { "\($0)*" }
-            .joined(separator: " ")
 
         return try await dbManager.read { db in
             let sql = """

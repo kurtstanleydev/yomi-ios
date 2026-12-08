@@ -28,7 +28,7 @@ public final class AniListClient: Sendable {
     }
 
     public var isLoggedIn: Bool {
-        accessToken != nil && !accessToken!.isEmpty
+        accessToken != nil && !(accessToken?.isEmpty ?? true)
     }
 
     public init() {}
@@ -62,23 +62,39 @@ public final class AniListClient: Sendable {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.httpBody = jsonData
 
-        let (data, _) = try await URLSession.shared.data(for: request)
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let dataDict = json["data"] as? [String: Any],
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            throw YomiError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8))
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        if let errors = json["errors"] as? [[String: Any]],
+           let firstMessage = errors.first?["message"] as? String {
+            throw YomiError.networkError("AniList API error: \(firstMessage)")
+        }
+
+        guard let dataDict = json["data"] as? [String: Any],
               let pageDict = dataDict["Page"] as? [String: Any],
               let mediaList = pageDict["media"] as? [[String: Any]] else {
             return []
         }
 
         return mediaList.compactMap { item in
-            guard let id = item["id"] as? Int64 else { return nil }
-            let titleDict = item["title"] as? [String: String]
-            let title = titleDict?["userPreferred"] ?? titleDict?["english"] ?? titleDict?["romaji"] ?? "Unknown Title"
-            let coverDict = item["coverImage"] as? [String: String]
-            let cover = coverDict?["large"]
-            let chapters = item["chapters"] as? Int ?? 0
+            guard let id = (item["id"] as? NSNumber)?.int64Value else { return nil }
+            // Cast as [String: Any] so null fields (e.g. missing English title) never drop the dictionary.
+            let titleDict = item["title"] as? [String: Any]
+            let title = (titleDict?["userPreferred"] as? String)
+                ?? (titleDict?["english"] as? String)
+                ?? (titleDict?["romaji"] as? String)
+                ?? "Unknown Title"
+            let coverDict = item["coverImage"] as? [String: Any]
+            let cover = coverDict?["large"] as? String
+            let chapters = (item["chapters"] as? NSNumber)?.intValue ?? 0
             let siteUrl = item["siteUrl"] as? String ?? "https://anilist.co/manga/\(id)"
 
             return TrackerSearchResult(id: id, title: title, coverUrl: cover, totalChapters: chapters, trackingUrl: siteUrl)
@@ -124,12 +140,18 @@ public final class AniListClient: Sendable {
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.httpBody = jsonData
 
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (data, response) = try await URLSession.shared.data(for: request)
         if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
-            throw YomiError.httpError(statusCode: http.statusCode, body: nil)
+            throw YomiError.httpError(statusCode: http.statusCode, body: String(data: data, encoding: .utf8))
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let errors = json["errors"] as? [[String: Any]],
+           let firstMessage = errors.first?["message"] as? String {
+            throw YomiError.networkError("AniList mutation failed: \(firstMessage)")
         }
     }
 }

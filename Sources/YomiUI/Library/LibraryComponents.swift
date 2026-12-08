@@ -38,6 +38,79 @@ public enum LibraryFilter: String, CaseIterable {
     }
 }
 
+/// Horizontal category shelf selector for `LibraryView`.
+struct LibraryCategoryBar: View {
+    let categories: [YomiCategory]
+    let categoryCounts: [Int64: Int]
+    let totalLibraryCount: Int
+    let selectedCategoryId: Int64?
+    let onSelect: (YomiCategory?) -> Void
+    let onManageCategories: () -> Void
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                categoryPill(
+                    title: "All",
+                    count: totalLibraryCount,
+                    isSelected: selectedCategoryId == nil
+                ) {
+                    onSelect(nil)
+                }
+
+                ForEach(categories) { category in
+                    categoryPill(
+                        title: category.name,
+                        count: category.id.flatMap { categoryCounts[$0] },
+                        isSelected: selectedCategoryId == category.id
+                    ) {
+                        onSelect(category)
+                    }
+                }
+
+                Button(action: onManageCategories) {
+                    Image(systemName: "slider.horizontal.2.square")
+                        .font(.system(size: 14, weight: .regular))
+                        .foregroundStyle(YomiTheme.textTertiary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Manage categories")
+            }
+            .padding(.horizontal, YomiTheme.contentPadding)
+            .padding(.vertical, 8)
+        }
+        .background(YomiTheme.pureBlack)
+        .overlay(alignment: .bottom) {
+            Rectangle().fill(YomiTheme.border).frame(height: 0.5)
+        }
+    }
+
+    private func categoryPill(title: String, count: Int?, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Text(title)
+                    .font(YomiFont.caption.weight(isSelected ? .semibold : .regular))
+                if let count, count > 0 {
+                    Text("\(count)")
+                        .font(YomiFont.micro)
+                        .foregroundStyle(isSelected ? YomiTheme.accentStrong : YomiTheme.textTertiary)
+                }
+            }
+            .foregroundStyle(isSelected ? .white : YomiTheme.textSecondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(isSelected ? YomiTheme.elevatedSurface : Color.clear)
+            .clipShape(Capsule())
+            .overlay(
+                Capsule().stroke(isSelected ? YomiTheme.borderStrong : Color.clear, lineWidth: 0.5)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 public struct LibraryFilterSheet: View {
     @Environment(\.dismiss) private var dismiss
     public let sort: LibrarySort

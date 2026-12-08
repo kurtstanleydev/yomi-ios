@@ -114,12 +114,7 @@ public struct CloudflareSolverSheet: View {
             }
         }
         .padding(13)
-        .background(YomiTheme.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(YomiTheme.border, lineWidth: 1)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .glassCard(cornerRadius: 14, strokeColor: YomiTheme.border)
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
     }
@@ -168,8 +163,14 @@ public struct CloudflareWebView: UIViewRepresentable {
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         config.preferences.javaScriptCanOpenWindowsAutomatically = true
 
-        let bounds = UIScreen.main.bounds
-        let initialFrame = bounds.width > 0 ? bounds : CGRect(x: 0, y: 0, width: 390, height: 844)
+        let screenBounds = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first?
+            .screen
+            .bounds
+        let initialFrame = (screenBounds?.width ?? 0) > 0
+            ? screenBounds!
+            : CGRect(x: 0, y: 0, width: 390, height: 844)
         let webView = WKWebView(frame: initialFrame, configuration: config)
         // Use native WebKit User-Agent so Cloudflare Turnstile bot verification does not
         // detect a runtime / UA mismatch and fail to load.

@@ -17,14 +17,15 @@ public struct MangaDetailView: View {
     @State private var chapterFilter: MangaChapterFilter = .all
     @State private var chapterSort: MangaChapterSort = .newest
     @State private var chapterSearch: String = ""
+    @State private var isShowingChapterSearch: Bool = false
     @State private var downloadedChapterIds: Set<Int64> = []
     @State private var errorMessage: String?
     @State private var isShowingMarkAllConfirmation: Bool = false
     @State private var isSourceAvailable: Bool = true
+    @State private var downloadManager = DownloadManager.shared
 
     private let mangaRepo = MangaRepository()
     private let chapterRepo = ChapterRepository()
-    private let downloadManager = DownloadManager.shared
     private let extensionManager = ExtensionManager.shared
 
     public init(manga: Manga) {
@@ -67,31 +68,23 @@ public struct MangaDetailView: View {
         }
     }
 
-    private var readCount: Int {
-        chapters.filter(\.read).count
-    }
-
-    private var unreadCount: Int {
-        max(0, chapters.count - readCount)
-    }
-
+    private var readCount: Int { chapters.filter(\.read).count }
     private var progressFraction: Double {
         guard !chapters.isEmpty else { return 0 }
         return Double(readCount) / Double(chapters.count)
     }
 
+    /// Selects the lowest-numbered in-progress chapter, else lowest-numbered unread chapter,
+    /// else the first chapter so "Start Reading" never drops users onto the newest spoiler chapter.
     private var resumeChapter: Chapter? {
-        if let inProgress = chapters.first(where: { !$0.read && $0.lastPageRead > 0 }) {
-            return inProgress
-        }
-        if let unread = chapters.first(where: { !$0.read }) {
-            return unread
-        }
-        return chapters.first
+        MangaDetailHelper.resumeChapter(from: chapters)
     }
 
     private var sourceName: String {
-        extensionManager.getSource(id: manga.sourceId)?.manifest.name ?? "Custom Source"
+        if manga.sourceId == LocalComicImporter.localSourceId {
+            return "Local Archive"
+        }
+        return extensionManager.getSource(id: manga.sourceId)?.manifest.name ?? "Custom Source"
     }
 
     private var resumeTitle: String {
@@ -99,7 +92,14 @@ public struct MangaDetailView: View {
         if resumeChapter.lastPageRead > 0 && !resumeChapter.read {
             return "Resume Ch. \(chapterNumberText(resumeChapter))"
         }
-        return readCount > 0 ? "Continue Reading" : "Start Reading"
+        return readCount > 0 ? "Continue Ch. \(chapterNumberText(resumeChapter))" : "Start Reading"
+    }
+
+    private var completedDownloadJobsCount: Int {
+        downloadManager.queue.filter {
+            if case .completed = $0.status { return true }
+            return false
+        }.count
     }
 
     public var body: some View {
@@ -132,7 +132,9 @@ public struct MangaDetailView: View {
                     }
 
                     if let errorMessage {
-                        MangaDetailErrorBanner(message: errorMessage)
+                        MangaDetailErrorBanner(message: errorMessage) {
+                            Task { await loadChapters(forceRefresh: true) }
+                        }
                     }
 
                     if progressFraction > 0 {
@@ -167,10 +169,25 @@ public struct MangaDetailView: View {
         #endif
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                moreMenu
+                MangaDetailMoreMenu(
+                    currentViewer: manga.viewer,
+                    isInLibrary: isInLibrary,
+                    onShowCategories: { isShowingCategorySheet = true },
+                    onShowTracking: { isShowingTrackingSheet = true },
+                    onSelectViewer: { setViewer($0) },
+                    onRemoveFromLibrary: { toggleLibrary() }
+                )
             }
         }
         .task { await loadChapters() }
+        .onChange(of: completedDownloadJobsCount) { _, _ in
+            downloadedChapterIds = downloadManager.downloadedChapterIDs()
+        }
+        .onChange(of: downloadManager.isProcessing) { _, isProcessing in
+            if !isProcessing {
+                downloadedChapterIds = downloadManager.downloadedChapterIDs()
+            }
+        }
         .sheet(isPresented: $isShowingCategorySheet) {
             if let mangaId = manga.id {
                 MangaCategorySheet(mangaId: mangaId) {
@@ -204,12 +221,27 @@ public struct MangaDetailView: View {
 
     private var chaptersSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center) {
+            HStack(alignment: .center, spacing: 12) {
                 Text("Chapters (\(chapters.count))")
                     .font(YomiFont.sectionTitle)
                     .foregroundStyle(YomiTheme.textPrimary)
 
                 Spacer()
+
+                if chapters.count > 10 {
+                    Button {
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            isShowingChapterSearch.toggle()
+                            if !isShowingChapterSearch { chapterSearch = "" }
+                        }
+                    } label: {
+                        Image(systemName: isShowingChapterSearch ? "xmark.circle.fill" : "magnifyingglass")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(isShowingChapterSearch ? YomiTheme.accentStrong : YomiTheme.textSecondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Search chapters")
+                }
 
                 if !chapters.isEmpty {
                     Button {
@@ -223,17 +255,20 @@ public struct MangaDetailView: View {
             }
             .padding(.top, 8)
 
+            if isShowingChapterSearch {
+                YomiSearchField(text: $chapterSearch, placeholder: "Filter by chapter number or title")
+            }
+
             if !chapters.isEmpty {
                 MangaChapterFilterBar(filter: $chapterFilter, sort: $chapterSort)
             }
 
             if isLoadingChapters && chapters.isEmpty {
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     ForEach(0..<6, id: \.self) { _ in
-                        Rectangle()
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(YomiTheme.surface)
-                            .frame(height: 44)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .frame(height: 46)
                     }
                 }
             } else if chapters.isEmpty {
@@ -256,11 +291,13 @@ public struct MangaDetailView: View {
                     chapterSearch = ""
                 }
             } else {
+                let activeQueueStatuses = chapterDownloadStatuses()
                 LazyVStack(spacing: 0) {
                     ForEach(visibleChapters, id: \.stableId) { chapter in
                         DetailChapterRow(
                             chapter: chapter,
                             isDownloaded: chapter.id.map { downloadedChapterIds.contains($0) } ?? false,
+                            downloadStatus: chapter.id.flatMap { activeQueueStatuses[$0] },
                             onTap: { activeChapterForReading = chapter },
                             onToggleRead: { toggleChapterRead(chapter) },
                             onToggleBookmark: { toggleChapterBookmark(chapter) },
@@ -272,50 +309,14 @@ public struct MangaDetailView: View {
         }
     }
 
-    private var moreMenu: some View {
-        Menu {
-            Button {
-                isShowingCategorySheet = true
-            } label: {
-                Label("Categories", systemImage: "folder")
+    private func chapterDownloadStatuses() -> [Int64: DownloadStatus] {
+        var result: [Int64: DownloadStatus] = [:]
+        for job in downloadManager.queue where job.manga.id == manga.id {
+            if let chapterId = job.chapter.id {
+                result[chapterId] = job.status
             }
-
-            Button {
-                isShowingTrackingSheet = true
-            } label: {
-                Label("Tracking", systemImage: "arrow.triangle.2.circlepath")
-            }
-
-            Menu {
-                ForEach(MangaViewer.allCases, id: \.self) { viewer in
-                    Button {
-                        setViewer(viewer)
-                    } label: {
-                        if manga.viewer == viewer {
-                            Label(viewer.title, systemImage: "checkmark")
-                        } else {
-                            Text(viewer.title)
-                        }
-                    }
-                }
-            } label: {
-                Label("Reading Direction", systemImage: "rectangle.on.rectangle")
-            }
-
-            Divider()
-
-            if isInLibrary {
-                Button(role: .destructive) {
-                    toggleLibrary()
-                } label: {
-                    Label("Remove from Library", systemImage: "trash")
-                }
-            }
-        } label: {
-            Image(systemName: "ellipsis")
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(YomiTheme.textSecondary)
         }
+        return result
     }
 
     // MARK: - Data Operations
@@ -350,6 +351,12 @@ public struct MangaDetailView: View {
         downloadedChapterIds = downloadManager.downloadedChapterIDs()
         if !chapters.isEmpty { isLoadingChapters = false }
 
+        if current.sourceId == LocalComicImporter.localSourceId {
+            isSourceAvailable = true
+            isLoadingChapters = false
+            return
+        }
+
         guard forceRefresh, let source = extensionManager.getSource(id: current.sourceId) else {
             isSourceAvailable = extensionManager.getSource(id: current.sourceId) != nil
             isLoadingChapters = false
@@ -366,20 +373,28 @@ public struct MangaDetailView: View {
                 merged.inLibrary = current.inLibrary
                 merged.viewer = current.viewer
                 merged.customThumbnailUrl = current.customThumbnailUrl
+                if merged.thumbnailUrl?.isEmpty ?? true { merged.thumbnailUrl = current.thumbnailUrl }
+                if merged.author?.isEmpty ?? true { merged.author = current.author }
+                if merged.artist?.isEmpty ?? true { merged.artist = current.artist }
+                if merged.description?.isEmpty ?? true { merged.description = current.description }
+                if merged.genres.isEmpty { merged.genres = current.genres }
                 if let saved = try? await mangaRepo.upsert(merged) {
                     manga = saved
                     current = saved
                 }
             }
 
-            if let freshChapters = try? await source.getChapterList(manga: current) {
-                let synced = try await chapterRepo.syncChapters(freshChapters, forMangaId: mangaId)
-                chapters = synced
+            let freshChapters = try await source.getChapterList(manga: current)
+            if !freshChapters.isEmpty {
+                _ = try await chapterRepo.syncChapters(freshChapters, forMangaId: mangaId)
+                chapters = (try? await chapterRepo.getChapters(forMangaId: mangaId)) ?? freshChapters
             } else if chapters.isEmpty {
                 errorMessage = "Source returned no chapters."
             }
         } catch {
-            errorMessage = error.localizedDescription
+            if !(error is CancellationError) {
+                errorMessage = error.localizedDescription
+            }
         }
 
         downloadedChapterIds = downloadManager.downloadedChapterIDs()
@@ -390,12 +405,9 @@ public struct MangaDetailView: View {
         let newValue = !isInLibrary
         isInLibrary = newValue
         manga.inLibrary = newValue
-
         Task {
-            if manga.id == nil {
-                if let saved = try? await mangaRepo.upsert(manga) {
-                    manga = saved
-                }
+            if manga.id == nil, let saved = try? await mangaRepo.upsert(manga) {
+                manga = saved
             }
             guard let mangaId = manga.id else { return }
             try? await mangaRepo.setInLibrary(mangaId: mangaId, inLibrary: newValue)
@@ -405,11 +417,9 @@ public struct MangaDetailView: View {
     private func toggleChapterRead(_ chapter: Chapter) {
         guard let chapterId = chapter.id else { return }
         let newStatus = !chapter.read
-
         if let index = chapters.firstIndex(where: { $0.id == chapterId }) {
             chapters[index].read = newStatus
         }
-
         Task {
             try? await chapterRepo.updateProgress(
                 chapterId: chapterId,
@@ -423,11 +433,9 @@ public struct MangaDetailView: View {
     private func toggleChapterBookmark(_ chapter: Chapter) {
         guard let chapterId = chapter.id else { return }
         let newBookmark = !chapter.bookmark
-
         if let index = chapters.firstIndex(where: { $0.id == chapterId }) {
             chapters[index].bookmark = newBookmark
         }
-
         Task {
             try? await chapterRepo.setBookmark(chapterId: chapterId, isBookmarked: newBookmark)
         }

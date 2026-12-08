@@ -30,11 +30,11 @@ public final class LibraryUpdateScheduler: @unchecked Sendable {
         #endif
     }
 
-    /// Schedules the next background library refresh (typically after 6 to 12 hours).
+    /// Schedules the next background library refresh (typically after 6 hours).
     public func scheduleNextLibraryRefresh() {
         #if os(iOS)
         let request = BGAppRefreshTaskRequest(identifier: Self.taskIdentifier)
-        request.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600) // 6 hours
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 6 * 3600)
 
         do {
             try BGTaskScheduler.shared.submit(request)
@@ -48,16 +48,13 @@ public final class LibraryUpdateScheduler: @unchecked Sendable {
     private func handleAppRefresh(task: BGAppRefreshTask) {
         scheduleNextLibraryRefresh()
 
-        let queue = OperationQueue()
-        queue.maxConcurrentOperationCount = 1
-
-        task.expirationHandler = {
-            queue.cancelAllOperations()
+        let updateTask = Task {
+            let success = await executeLibraryUpdate()
+            task.setTaskCompleted(success: success && !Task.isCancelled)
         }
 
-        Task {
-            let success = await executeLibraryUpdate()
-            task.setTaskCompleted(success: success)
+        task.expirationHandler = {
+            updateTask.cancel()
         }
     }
     #endif
@@ -65,40 +62,44 @@ public final class LibraryUpdateScheduler: @unchecked Sendable {
     private func executeLibraryUpdate() async -> Bool {
         do {
             let libraryMangas = try await mangaRepo.getLibraryMangas()
-            var newChaptersFound = 0
+            let autoDownload = UserDefaults.standard.bool(forKey: "yomi.download.autoNext")
+                || UserDefaults.standard.bool(forKey: "yomi_auto_download_new_chapters")
 
             for manga in libraryMangas {
+                guard !Task.isCancelled else { return false }
                 guard let mangaId = manga.id,
                       let src = extensionManager.getSource(id: manga.sourceId) else { continue }
 
-                // Fetch existing chapters
-                let existingChapters = try await chapterRepo.getChapters(forMangaId: mangaId)
-                let existingUrls = Set(existingChapters.map { $0.url })
+                do {
+                    let existingChapters = try await chapterRepo.getChapters(forMangaId: mangaId)
+                    let existingUrls = Set(existingChapters.map(\.url))
 
-                // Fetch latest chapters from remote source
-                let freshChapters = try await src.getChapterList(manga: manga)
-                let newlyDiscovered = freshChapters.filter { !existingUrls.contains($0.url) }
+                    let freshChapters = try await src.getChapterList(manga: manga)
+                    guard !Task.isCancelled else { return false }
 
-                if !newlyDiscovered.isEmpty {
-                    _ = try await chapterRepo.syncChapters(freshChapters, forMangaId: mangaId)
-                    newChaptersFound += newlyDiscovered.count
+                    let newlyDiscoveredUrls = Set(freshChapters.map(\.url)).subtracting(existingUrls)
+                    guard !newlyDiscoveredUrls.isEmpty else { continue }
 
-                    // Send local notification
-                    if let newest = newlyDiscovered.first {
+                    // Persist first so synced chapters carry database primary keys required by DownloadManager.
+                    let syncedChapters = try await chapterRepo.syncChapters(freshChapters, forMangaId: mangaId)
+                    let persistedNewChapters = syncedChapters.filter { newlyDiscoveredUrls.contains($0.url) }
+
+                    if let newest = persistedNewChapters.first {
                         sendNewChapterNotification(mangaTitle: manga.title, chapterTitle: newest.displayTitle)
                     }
 
-                    // Auto-download new chapters if enabled
-                    let autoDownload = UserDefaults.standard.bool(forKey: "yomi_auto_download_new_chapters")
-                    if autoDownload {
-                        downloadManager.enqueue(manga: manga, chapters: newlyDiscovered, source: src)
+                    if autoDownload && !persistedNewChapters.isEmpty {
+                        downloadManager.enqueue(manga: manga, chapters: persistedNewChapters, source: src)
                     }
+                } catch {
+                    // Isolate single-source errors so remaining library titles still update.
+                    print("[LibraryUpdateScheduler] Failed to refresh \(manga.title): \(error)")
                 }
             }
 
             return true
         } catch {
-            print("[LibraryUpdateScheduler] Error updating library: \(error)")
+            print("[LibraryUpdateScheduler] Error loading library for update: \(error)")
             return false
         }
     }
@@ -112,7 +113,7 @@ public final class LibraryUpdateScheduler: @unchecked Sendable {
         let request = UNNotificationRequest(
             identifier: UUID().uuidString,
             content: content,
-            trigger: nil // Immediate delivery
+            trigger: nil
         )
 
         UNUserNotificationCenter.current().add(request)

@@ -10,6 +10,7 @@ enum BrowseSegment: String, CaseIterable {
 
 public struct BrowseView: View {
     @State private var selectedSegment: BrowseSegment = .sources
+    @State private var hasOpenedStore: Bool = false
     @State private var extensionManager = ExtensionManager.shared
     @State private var isShowingSourceManagement: Bool = false
     @State private var sourceToRemove: SourceManifest?
@@ -30,19 +31,29 @@ public struct BrowseView: View {
                     header
                     segmentControl
 
-                    if selectedSegment == .sources {
+                    ZStack {
                         SourcesCatalogView(
                             sources: sources,
                             onManageSources: { isShowingSourceManagement = true },
-                            onOpenStore: { selectedSegment = .extensions },
+                            onOpenStore: {
+                                hasOpenedStore = true
+                                withAnimation(.easeOut(duration: 0.16)) { selectedSegment = .extensions }
+                            },
                             onRemoveSource: { manifest in sourceToRemove = manifest }
                         )
-                        .transition(.opacity)
-                    } else {
-                        ExtensionStoreView(embedded: true)
-                            .transition(.opacity)
+                        .opacity(selectedSegment == .sources ? 1 : 0)
+                        .allowsHitTesting(selectedSegment == .sources)
+
+                        if hasOpenedStore {
+                            ExtensionStoreView(embedded: true)
+                                .opacity(selectedSegment == .extensions ? 1 : 0)
+                                .allowsHitTesting(selectedSegment == .extensions)
+                        }
                     }
                 }
+            }
+            .onChange(of: selectedSegment) { _, newSegment in
+                if newSegment == .extensions { hasOpenedStore = true }
             }
             .yomiNavigationBarHidden()
             .sheet(isPresented: $isShowingSourceManagement) {

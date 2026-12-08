@@ -166,5 +166,25 @@ public enum SchemaMigrations {
             )
             try ExtensionRepoRecord(repo: defaultRepo).insert(db, onConflict: .ignore)
         }
+
+        // MARK: - v4: Composite Performance Indexes (Additive Only)
+        migrator.registerMigration("v4_performance_indexes") { db in
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_chapters_manga_order
+                ON chapters(manga_id, chapter_number DESC, source_order ASC);
+            """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_chapters_manga_read
+                ON chapters(manga_id, read);
+            """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_chapters_recent_updates
+                ON chapters(date_fetch DESC, date_upload DESC, id DESC);
+            """)
+            try db.execute(sql: """
+                CREATE INDEX IF NOT EXISTS idx_manga_categories_cat_manga
+                ON manga_categories(category_id, manga_id);
+            """)
+        }
     }
 }

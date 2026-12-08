@@ -5,6 +5,7 @@ import YomiDatabase
 public struct SourceExplorationView: View {
     public let source: any SourceProtocol
 
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @State private var mangas: [Manga] = []
     @State private var libraryKeys: Set<String> = []
     @State private var mode: SourceBrowseMode = .popular
@@ -22,10 +23,15 @@ public struct SourceExplorationView: View {
     @State private var searchDebounceTask: Task<Void, Never>?
 
     private let mangaRepo = MangaRepository()
-    private let columns = [GridItem(.adaptive(minimum: 108, maximum: 158), spacing: 12)]
 
     public init(source: any SourceProtocol) {
         self.source = source
+    }
+
+    private var columns: [GridItem] {
+        let minWidth: CGFloat = horizontalSizeClass == .regular ? 132 : 108
+        let maxWidth: CGFloat = horizontalSizeClass == .regular ? 176 : 158
+        return [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth), spacing: 12)]
     }
 
     private var hasActiveFilters: Bool {
@@ -62,7 +68,9 @@ public struct SourceExplorationView: View {
                     } else {
                         resultsGrid
 
-                        if hasNextPage {
+                        if let errorMessage {
+                            paginationErrorBanner(errorMessage)
+                        } else if hasNextPage {
                             loadMoreButton
                         }
                     }
@@ -72,7 +80,7 @@ public struct SourceExplorationView: View {
                 .padding(.bottom, 30)
             }
             .scrollIndicators(.hidden)
-            .refreshable { reload() }
+            .refreshable { await refresh() }
         }
         .navigationTitle(source.manifest.name)
         #if os(iOS)
@@ -88,6 +96,7 @@ public struct SourceExplorationView: View {
                         Image(systemName: hasActiveFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                             .foregroundStyle(hasActiveFilters ? YomiTheme.accentStrong : YomiTheme.textSecondary)
                     }
+                    .accessibilityLabel("Source filters")
                 }
             }
         }
@@ -161,7 +170,7 @@ public struct SourceExplorationView: View {
         }
     }
 
-    // MARK: - Search and modes
+    // MARK: - Search and Modes
 
     private var searchAndMode: some View {
         VStack(spacing: 10) {
@@ -173,10 +182,13 @@ public struct SourceExplorationView: View {
                     reload()
                 }
             )
-            .onChange(of: searchQuery) { _, newValue in
+            .onChange(of: searchQuery) { oldValue, newValue in
+                let oldTrimmed = oldValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                let newTrimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard oldTrimmed != newTrimmed else { return }
+
                 searchDebounceTask?.cancel()
-                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.isEmpty {
+                if newTrimmed.isEmpty {
                     reload()
                 } else {
                     searchDebounceTask = Task {
@@ -187,23 +199,35 @@ public struct SourceExplorationView: View {
                 }
             }
 
-            HStack(spacing: 8) {
-                if source.manifest.supportsLatest {
-                    YomiSegmentedControl(
-                        selection: $mode,
-                        items: SourceBrowseMode.allCases,
-                        title: { $0.title }
-                    )
-                    .onChange(of: mode) { _, _ in
-                        if !hasQuery { reload() }
+            if hasQuery {
+                HStack(spacing: 8) {
+                    YomiTag("SEARCH RESULTS", tint: YomiTheme.accentStrong)
+                    if hasActiveFilters {
+                        YomiTag("FILTERED", tint: YomiTheme.warning)
                     }
-                } else {
-                    HStack {
-                        YomiTag("POPULAR", tint: YomiTheme.accentStrong)
-                        Spacer()
-                        if hasActiveFilters {
-                            YomiTag("FILTERED", tint: YomiTheme.warning)
-                        }
+                    Spacer()
+                    Button("Clear Search") {
+                        searchQuery = ""
+                    }
+                    .font(YomiFont.caption.weight(.semibold))
+                    .foregroundStyle(YomiTheme.accentStrong)
+                    .buttonStyle(.plain)
+                }
+            } else if source.manifest.supportsLatest {
+                YomiSegmentedControl(
+                    selection: $mode,
+                    items: SourceBrowseMode.allCases,
+                    title: { $0.title }
+                )
+                .onChange(of: mode) { _, _ in
+                    reload()
+                }
+            } else {
+                HStack {
+                    YomiTag("POPULAR", tint: YomiTheme.accentStrong)
+                    Spacer()
+                    if hasActiveFilters {
+                        YomiTag("FILTERED", tint: YomiTheme.warning)
                     }
                 }
             }
@@ -257,6 +281,32 @@ public struct SourceExplorationView: View {
         .onAppear {
             fetchNextPage()
         }
+    }
+
+    private func paginationErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(YomiTheme.warning)
+            Text(message)
+                .font(YomiFont.caption)
+                .foregroundStyle(YomiTheme.textSecondary)
+                .lineLimit(2)
+            Spacer(minLength: 4)
+            Button("Retry") {
+                errorMessage = nil
+                fetchNextPage()
+            }
+            .font(YomiFont.caption.weight(.semibold))
+            .foregroundStyle(YomiTheme.accentStrong)
+            .buttonStyle(.plain)
+        }
+        .padding(10)
+        .background(YomiTheme.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(YomiTheme.border, lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var skeletonGrid: some View {
@@ -316,8 +366,6 @@ public struct SourceExplorationView: View {
         let isInLibrary = libraryKeys.contains(key)
         do {
             if isInLibrary {
-                // Catalog results do not carry a database id. Resolve the saved row by
-                // source/url before mutating it, otherwise removal silently does nothing.
                 let saved = try await mangaRepo.getManga(sourceId: manga.sourceId, url: manga.url)
                 if let id = manga.id ?? saved?.id {
                     try await mangaRepo.setInLibrary(mangaId: id, inLibrary: false)
@@ -344,6 +392,11 @@ public struct SourceExplorationView: View {
         } catch {
             print("[SourceExploration] Library toggle failed: \(error)")
         }
+    }
+
+    private func refresh() async {
+        reload()
+        await loadTask?.value
     }
 
     private func reload() {
@@ -390,19 +443,21 @@ public struct SourceExplorationView: View {
                 }
 
                 await MainActor.run {
-                    // Ignore responses from a query, mode, or reload that has since been replaced.
-                    guard generation == loadGeneration else { return }
+                    guard generation == loadGeneration, !Task.isCancelled else { return }
                     let existing = Set(mangas.map(\.stableId))
-                    mangas.append(contentsOf: result.mangas.filter { !existing.contains($0.stableId) })
-                    hasNextPage = result.hasNextPage
+                    let fresh = result.mangas.filter { !existing.contains($0.stableId) }
+                    mangas.append(contentsOf: fresh)
+                    hasNextPage = result.hasNextPage && !fresh.isEmpty
                     currentPage += 1
                     isLoading = false
                     isLoadingMore = false
                 }
             } catch {
                 await MainActor.run {
-                    guard generation == loadGeneration else { return }
-                    errorMessage = error.localizedDescription
+                    guard generation == loadGeneration, !Task.isCancelled else { return }
+                    if !(error is CancellationError) {
+                        errorMessage = error.localizedDescription
+                    }
                     isLoading = false
                     isLoadingMore = false
                 }

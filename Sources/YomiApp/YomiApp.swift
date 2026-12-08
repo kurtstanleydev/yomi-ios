@@ -68,17 +68,26 @@ public struct YomiApp: App {
                 }
             }
         } else if url.scheme == "yomi" {
-            // Handle OAuth callbacks (e.g. AniList yomi://oauth#access_token=...)
-            if let fragment = url.fragment, fragment.contains("access_token=") {
-                let params = fragment.components(separatedBy: "&")
-                for param in params {
-                    let pair = param.components(separatedBy: "=")
-                    if pair.count == 2 && pair[0] == "access_token" {
-                        AniListClient.shared.accessToken = pair[1]
-                        break
-                    }
+            // Handle OAuth callbacks (e.g. AniList yomi://oauth#access_token=... or ?access_token=...)
+            if let token = extractOAuthAccessToken(from: url), !token.isEmpty {
+                AniListClient.shared.accessToken = token
+            }
+        }
+    }
+
+    private func extractOAuthAccessToken(from url: URL) -> String? {
+        if let fragment = url.fragment {
+            for param in fragment.components(separatedBy: "&") {
+                let pair = param.split(separator: "=", maxSplits: 1)
+                if pair.count == 2 && pair[0] == "access_token" {
+                    return String(pair[1]).removingPercentEncoding ?? String(pair[1])
                 }
             }
         }
+        if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let queryToken = components.queryItems?.first(where: { $0.name == "access_token" })?.value {
+            return queryToken
+        }
+        return nil
     }
 }

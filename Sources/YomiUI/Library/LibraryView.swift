@@ -5,6 +5,8 @@ import YomiDownload
 
 /// Minimalist, cover-forward personal manga library on True OLED Black canvas.
 public struct LibraryView: View {
+    @Environment(\.horizontalSizeClass) private var horizontalSizeClass
+
     @State private var mangas: [Manga] = []
     @State private var categories: [YomiCategory] = []
     @State private var categoryCounts: [Int64: Int] = [:]
@@ -12,6 +14,7 @@ public struct LibraryView: View {
     @State private var selectedCategoryId: Int64? = nil
     @State private var searchQuery: String = ""
     @State private var isLoading: Bool = false
+    @State private var hasLoadedOnce: Bool = false
     @State private var errorMessage: String?
 
     @State private var progressByManga: [Int64: MangaChapterProgress] = [:]
@@ -37,31 +40,19 @@ public struct LibraryView: View {
     private let biometricManager = BiometricSecurityManager.shared
     private let router = AppRouter.shared
 
-    private let gridColumns = [
-        GridItem(.adaptive(minimum: 104, maximum: 140), spacing: 12)
-    ]
-
     public init() {}
 
-    private var sort: LibrarySort {
-        LibrarySort(rawValue: sortRaw) ?? .title
+    private var gridColumns: [GridItem] {
+        let minWidth: CGFloat = horizontalSizeClass == .regular ? 132 : 104
+        let maxWidth: CGFloat = horizontalSizeClass == .regular ? 176 : 144
+        return [GridItem(.adaptive(minimum: minWidth, maximum: maxWidth), spacing: 12)]
     }
 
-    private var filter: LibraryFilter {
-        LibraryFilter(rawValue: filterRaw) ?? .all
-    }
-
-    private var isListLayout: Bool {
-        layoutRaw == "list"
-    }
-
-    private var selectedCategory: YomiCategory? {
-        categories.first { $0.id == selectedCategoryId }
-    }
-
-    private var unreadTotal: Int {
-        progressByManga.values.reduce(0) { $0 + $1.unreadChapters }
-    }
+    private var sort: LibrarySort { LibrarySort(rawValue: sortRaw) ?? .title }
+    private var filter: LibraryFilter { LibraryFilter(rawValue: filterRaw) ?? .all }
+    private var isListLayout: Bool { layoutRaw == "list" }
+    private var selectedCategory: YomiCategory? { categories.first { $0.id == selectedCategoryId } }
+    private var unreadTotal: Int { progressByManga.values.reduce(0) { $0 + $1.unreadChapters } }
 
     private var displayedMangas: [Manga] {
         var items = mangas
@@ -76,8 +67,7 @@ public struct LibraryView: View {
         }
 
         switch filter {
-        case .all:
-            break
+        case .all: break
         case .unread:
             items = items.filter { (progressByManga[$0.id ?? -1]?.unreadChapters ?? 0) > 0 }
         case .downloaded:
@@ -112,12 +102,23 @@ public struct LibraryView: View {
                 YomiBackground(showsGlow: false)
 
                 VStack(spacing: 0) {
-                    categoryBar
+                    LibraryCategoryBar(
+                        categories: categories,
+                        categoryCounts: categoryCounts,
+                        totalLibraryCount: totalLibraryCount,
+                        selectedCategoryId: selectedCategoryId,
+                        onSelect: { selectCategory($0) },
+                        onManageCategories: { isShowingCategoryManager = true }
+                    )
 
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
                             if privacyManager.isIncognitoMode {
                                 incognitoNotice
+                            }
+
+                            if filter != .all {
+                                activeFilterPill
                             }
 
                             if isLoading && mangas.isEmpty {
@@ -142,7 +143,7 @@ public struct LibraryView: View {
                         .padding(.bottom, 24)
                     }
                     .scrollIndicators(.hidden)
-                    .refreshable { await loadLibrary() }
+                    .refreshable { await loadLibrary(showsSpinner: false) }
                 }
             }
             .navigationTitle("Library")
@@ -159,23 +160,27 @@ public struct LibraryView: View {
                 }
 
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        isShowingFilters = true
-                    } label: {
+                    Button { isShowingFilters = true } label: {
                         Image(systemName: filter == .all ? "line.3.horizontal.decrease.circle" : "line.3.horizontal.decrease.circle.fill")
                             .foregroundStyle(filter == .all ? YomiTheme.textSecondary : YomiTheme.accentStrong)
                     }
+                    .accessibilityLabel("Filter and sort library")
 
                     Button {
-                        layoutRaw = isListLayout ? "grid" : "list"
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            layoutRaw = isListLayout ? "grid" : "list"
+                        }
                     } label: {
                         Image(systemName: isListLayout ? "square.grid.2x2" : "list.bullet")
                             .foregroundStyle(YomiTheme.textSecondary)
                     }
+                    .accessibilityLabel(isListLayout ? "Grid view" : "List view")
                 }
             }
             .searchable(text: $searchQuery, prompt: "Search titles or authors")
-            .sheet(isPresented: $isShowingCategoryManager) {
+            .sheet(isPresented: $isShowingCategoryManager, onDismiss: {
+                Task { await loadLibrary(showsSpinner: false) }
+            }) {
                 NavigationStack { CategoryManagerView() }
                     .presentationDetents([.medium, .large])
             }
@@ -203,77 +208,49 @@ public struct LibraryView: View {
             } message: {
                 Text("The title stays available in its source. Your reading history is kept.")
             }
-            .task { await loadLibrary() }
+            .task {
+                await loadLibrary(showsSpinner: !hasLoadedOnce)
+                hasLoadedOnce = true
+            }
+            .onAppear {
+                if hasLoadedOnce {
+                    Task { await loadLibrary(showsSpinner: false) }
+                }
+            }
             .onChange(of: selectedCategoryId) { _, _ in
                 Task { await loadLibrary(showsSpinner: false) }
             }
         }
     }
 
-    // MARK: - Category Bar
+    // MARK: - Subviews
 
-    private var categoryBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                categoryPill(
-                    title: "All",
-                    count: totalLibraryCount,
-                    isSelected: selectedCategoryId == nil
-                ) {
-                    selectCategory(nil)
-                }
-
-                ForEach(categories) { category in
-                    categoryPill(
-                        title: category.name,
-                        count: category.id.flatMap { categoryCounts[$0] },
-                        isSelected: selectedCategoryId == category.id
-                    ) {
-                        selectCategory(category)
-                    }
-                }
-
-                Button {
-                    isShowingCategoryManager = true
-                } label: {
-                    Image(systemName: "slider.horizontal.2.square")
-                        .font(.system(size: 14, weight: .regular))
-                        .foregroundStyle(YomiTheme.textTertiary)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 6)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, YomiTheme.contentPadding)
-            .padding(.vertical, 8)
-        }
-        .background(YomiTheme.pureBlack)
-        .overlay(alignment: .bottom) {
-            Rectangle().fill(YomiTheme.border).frame(height: 0.5)
-        }
-    }
-
-    private func categoryPill(title: String, count: Int?, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            HStack(spacing: 4) {
-                Text(title)
-                    .font(YomiFont.caption.weight(isSelected ? .semibold : .regular))
-                if let count, count > 0 {
-                    Text("\(count)")
-                        .font(YomiFont.micro)
-                        .foregroundStyle(isSelected ? YomiTheme.accentStrong : YomiTheme.textTertiary)
+    private var activeFilterPill: some View {
+        HStack(spacing: 8) {
+            Image(systemName: filter.icon)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(YomiTheme.accentStrong)
+            Text("Filtered: \(filter.title)")
+                .font(YomiFont.caption.weight(.semibold))
+                .foregroundStyle(YomiTheme.textPrimary)
+            Spacer()
+            Button("Clear") {
+                withAnimation(.easeOut(duration: 0.14)) {
+                    filterRaw = LibraryFilter.all.rawValue
                 }
             }
-            .foregroundStyle(isSelected ? .white : YomiTheme.textSecondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(isSelected ? YomiTheme.elevatedSurface : Color.clear)
-            .clipShape(Capsule())
-            .overlay(
-                Capsule().stroke(isSelected ? YomiTheme.borderStrong : Color.clear, lineWidth: 0.5)
-            )
+            .font(YomiFont.caption.weight(.semibold))
+            .foregroundStyle(YomiTheme.accentStrong)
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(YomiTheme.surface)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .stroke(YomiTheme.border, lineWidth: 0.5)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     private var incognitoNotice: some View {
@@ -290,8 +267,6 @@ public struct LibraryView: View {
         .background(YomiTheme.accentSoft)
         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
     }
-
-    // MARK: - Content Layouts
 
     private var gridContent: some View {
         LazyVGrid(columns: gridColumns, alignment: .leading, spacing: 14) {
@@ -332,22 +307,30 @@ public struct LibraryView: View {
 
     @ViewBuilder
     private func contextMenu(for manga: Manga) -> some View {
-        Button {
-            mangaToRemove = manga
-            isConfirmingRemoval = true
-        } label: {
-            Label("Remove from Library", systemImage: "trash")
-        }
+        if manga.id != nil {
+            Button {
+                resumeReading(manga)
+            } label: {
+                Label("Continue Reading", systemImage: "play.fill")
+            }
 
-        if let id = manga.id {
             Button {
                 Task {
-                    try? await chapterRepo.markAllChaptersRead(forMangaId: id)
-                    await loadLibrary(showsSpinner: false)
+                    if let id = manga.id {
+                        try? await chapterRepo.markAllChaptersRead(forMangaId: id)
+                        await loadLibrary(showsSpinner: false)
+                    }
                 }
             } label: {
                 Label("Mark All Read", systemImage: "checkmark.circle")
             }
+        }
+
+        Button(role: .destructive) {
+            mangaToRemove = manga
+            isConfirmingRemoval = true
+        } label: {
+            Label("Remove from Library", systemImage: "trash")
         }
     }
 
@@ -364,7 +347,7 @@ public struct LibraryView: View {
 
     @ViewBuilder
     private var emptyState: some View {
-        if mangas.isEmpty {
+        if totalLibraryCount == 0 && mangas.isEmpty {
             YomiEmptyState(
                 icon: "books.vertical",
                 title: "Your Library Is Empty",
@@ -382,10 +365,19 @@ public struct LibraryView: View {
             ) {
                 searchQuery = ""
             }
+        } else if filter != .all {
+            YomiEmptyState(
+                icon: filter.icon,
+                title: "No \(filter.title)",
+                message: "None of the titles here match the \"\(filter.title)\" filter.",
+                actionTitle: "Show All Titles"
+            ) {
+                filterRaw = LibraryFilter.all.rawValue
+            }
         } else {
             YomiEmptyState(
                 icon: "tray",
-                title: "No Titles in Category",
+                title: "No Titles in \(selectedCategory?.name ?? "Category")",
                 message: "This category does not have any manga yet.",
                 actionTitle: "Show All Titles"
             ) {
@@ -409,6 +401,13 @@ public struct LibraryView: View {
             let loadedCategories = try await categoriesTask
             let loadedCategoryCounts = (try? await categoryCountsTask) ?? [:]
             let loadedTotalCount = (try? await totalCountTask) ?? 0
+
+            // Reset selected category if it was deleted in CategoryManagerView.
+            if let activeCategoryId = selectedCategoryId,
+               !loadedCategories.contains(where: { $0.id == activeCategoryId }) {
+                selectedCategoryId = nil
+            }
+
             let loadedMangas: [Manga]
             if let selectedCategoryId {
                 loadedMangas = try await mangaRepo.getLibraryMangas(forCategoryId: selectedCategoryId)
@@ -436,6 +435,25 @@ public struct LibraryView: View {
             errorMessage = error.localizedDescription
         }
         isLoading = false
+    }
+
+    private func resumeReading(_ manga: Manga) {
+        guard let mangaId = manga.id else { return }
+        Task {
+            let chapters = (try? await chapterRepo.getChapters(forMangaId: mangaId)) ?? []
+            let ascending = chapters.sorted { lhs, rhs in
+                let lhsNum = lhs.chapterNumber >= 0 ? lhs.chapterNumber : Float(lhs.sourceOrder)
+                let rhsNum = rhs.chapterNumber >= 0 ? rhs.chapterNumber : Float(rhs.sourceOrder)
+                return lhsNum == rhsNum ? lhs.sourceOrder < rhs.sourceOrder : lhsNum < rhsNum
+            }
+            let target = ascending.first(where: { !$0.read && $0.lastPageRead > 0 })
+                ?? ascending.first(where: { !$0.read })
+                ?? ascending.first
+            guard let target else { return }
+            await MainActor.run {
+                readerRequest = ReaderRequest(manga: manga, chapter: target)
+            }
+        }
     }
 
     private func selectCategory(_ category: YomiCategory?) {

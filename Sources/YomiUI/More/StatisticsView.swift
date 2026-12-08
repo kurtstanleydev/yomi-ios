@@ -81,7 +81,7 @@ public struct StatisticsView: View {
                                 tint: YomiTheme.success
                             )
                             statCard(
-                                value: ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file),
+                                value: YomiFormatters.byteCount(downloadedBytes),
                                 label: "Offline storage",
                                 icon: "internaldrive.fill",
                                 tint: YomiTheme.warning

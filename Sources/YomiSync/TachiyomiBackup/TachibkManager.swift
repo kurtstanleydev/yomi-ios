@@ -41,12 +41,26 @@ public final class TachibkManager: Sendable {
         var totalMangas = 0
         var totalChapters = 0
 
-        // 1. Restore Categories
+        // 1. Restore Categories without duplicating existing categories of the same name
+        let existingCategories = try await categoryRepo.getAllCategories()
+        var existingByName: [String: Int64] = [:]
+        for cat in existingCategories {
+            if let id = cat.id {
+                existingByName[cat.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()] = id
+            }
+        }
+
         var categoryMap: [Int: Int64] = [:]
         for cat in root.backupCategories {
-            let created = try await categoryRepo.createCategory(name: cat.name, isLocked: false)
-            if let id = created.id {
-                categoryMap[cat.order] = id
+            let normalized = cat.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let existingId = existingByName[normalized] {
+                categoryMap[cat.order] = existingId
+            } else {
+                let created = try await categoryRepo.createCategory(name: cat.name, isLocked: false)
+                if let id = created.id {
+                    categoryMap[cat.order] = id
+                    existingByName[normalized] = id
+                }
             }
         }
 
@@ -72,13 +86,11 @@ public final class TachibkManager: Sendable {
             guard let mangaId = savedManga.id else { continue }
             totalMangas += 1
 
-            // Bind categories
             let mappedCatIds = bManga.categories.compactMap { categoryMap[$0] }
             if !mappedCatIds.isEmpty {
                 try await categoryRepo.setMangaCategories(mangaId: mangaId, categoryIds: mappedCatIds)
             }
 
-            // Restore Chapters
             let chapters: [Chapter] = bManga.chapters.map { bCh in
                 Chapter(
                     mangaId: mangaId,
@@ -97,7 +109,6 @@ public final class TachibkManager: Sendable {
             _ = try await chapterRepo.syncChapters(chapters, forMangaId: mangaId)
             totalChapters += chapters.count
 
-            // Restore Trackers
             for bTrack in bManga.tracking {
                 let track = Track(
                     mangaId: mangaId,
@@ -122,6 +133,12 @@ public final class TachibkManager: Sendable {
     public func exportBackup(to destinationURL: URL) async throws {
         let libraryMangas = try await mangaRepo.getLibraryMangas()
         let categories = try await categoryRepo.getAllCategories()
+        var categoryIdToOrder: [Int64: Int] = [:]
+        for cat in categories {
+            if let id = cat.id {
+                categoryIdToOrder[id] = cat.order
+            }
+        }
 
         var backupMangas: [BackupManga] = []
 
@@ -160,6 +177,9 @@ public final class TachibkManager: Sendable {
                 )
             }
 
+            // Export category order indices matching BackupCategory.order (not volatile DB primary keys).
+            let categoryOrders = catIds.compactMap { categoryIdToOrder[$0] }
+
             let bManga = BackupManga(
                 source: manga.sourceId,
                 url: manga.url,
@@ -175,7 +195,7 @@ public final class TachibkManager: Sendable {
                 viewer: manga.viewer.rawValue,
                 chapterFlags: manga.chapterFlags,
                 chapters: bChapters,
-                categories: catIds.map { Int($0) },
+                categories: categoryOrders,
                 tracking: bTracks
             )
             backupMangas.append(bManga)
@@ -189,18 +209,39 @@ public final class TachibkManager: Sendable {
         let jsonEncoder = JSONEncoder()
         jsonEncoder.outputFormatting = .prettyPrinted
         let jsonData = try jsonEncoder.encode(root)
-
-        // Compress or write directly to target URL
-        try jsonData.write(to: destinationURL)
+        try jsonData.write(to: destinationURL, options: .atomic)
     }
 
+    /// Inflates RFC 1952 GZIP payloads by stripping the GZIP header/trailer and decoding raw deflate.
     private func decompressGZIPIfNeeded(data: Data) -> Data {
-        // Detect GZIP header magic bytes (0x1f, 0x8b)
-        guard data.count > 2, data[0] == 0x1f, data[1] == 0x8b else {
+        guard data.count > 18, data[0] == 0x1f, data[1] == 0x8b, data[2] == 0x08 else {
             return data
         }
-        // If compressed, decode payload via NSData decompression
-        if let decompressed = try? (data as NSData).decompressed(using: .zlib) as Data {
+
+        let flags = data[3]
+        var offset = 10
+        let payloadEnd = data.count - 8
+
+        if (flags & 0x04) != 0 { // FEXTRA
+            guard offset + 2 <= payloadEnd else { return data }
+            let extraLen = Int(data[offset]) | (Int(data[offset + 1]) << 8)
+            offset += 2 + extraLen
+        }
+        if (flags & 0x08) != 0 { // FNAME
+            while offset < payloadEnd && data[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x10) != 0 { // FCOMMENT
+            while offset < payloadEnd && data[offset] != 0 { offset += 1 }
+            offset += 1
+        }
+        if (flags & 0x02) != 0 { // FHCRC
+            offset += 2
+        }
+
+        guard offset < payloadEnd else { return data }
+        let deflated = data.subdata(in: offset..<payloadEnd)
+        if let decompressed = try? (deflated as NSData).decompressed(using: .zlib) as Data {
             return decompressed
         }
         return data

@@ -20,8 +20,13 @@ public enum CloudflareHostPolicy {
         var host = normalizedHost(raw)
         if host == "mangakakalot.com" || host.hasSuffix(".mangakakalot.com")
             || host == "mangakakalot.tv" || host.hasSuffix(".mangakakalot.tv")
-            || host == "mangakakalot.org" || host.hasSuffix(".mangakakalot.org") {
-            host = "www.mangakakalot.gg"
+            || host == "mangakakalot.org" || host.hasSuffix(".mangakakalot.org")
+            || host == "mangakakalot.gg" || host.hasSuffix(".mangakakalot.gg")
+            || host == "mangagoku.com" || host.hasSuffix(".mangagoku.com")
+            || host == "mangakakalove.com" {
+            host = "www.mangakakalove.com"
+        } else if host == "asuracomic.net" || host.hasSuffix(".asuracomic.net") {
+            host = "asurascans.com"
         }
         return host
     }

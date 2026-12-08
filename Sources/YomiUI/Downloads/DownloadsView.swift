@@ -21,21 +21,21 @@ public struct DownloadsView: View {
     private var activeJobs: [DownloadJob] {
         downloadManager.queue.filter { job in
             switch job.status {
-            case .completed:
-                return false
-            case .queued, .downloading, .failed, .paused:
-                return true
+            case .completed: return false
+            case .queued, .downloading, .failed, .paused: return true
             }
         }
     }
 
-    private var totalChapters: Int {
-        groups.reduce(0) { $0 + $1.chapters.count }
+    private var completedJobsCount: Int {
+        downloadManager.queue.filter {
+            if case .completed = $0.status { return true }
+            return false
+        }.count
     }
 
-    private var totalBytes: Int64 {
-        groups.reduce(0) { $0 + $1.byteCount }
-    }
+    private var totalChapters: Int { groups.reduce(0) { $0 + $1.chapters.count } }
+    private var totalBytes: Int64 { groups.reduce(0) { $0 + $1.byteCount } }
 
     public var body: some View {
         ZStack {
@@ -73,22 +73,16 @@ public struct DownloadsView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Menu {
-                    Button {
-                        Task { await loadDownloads() }
-                    } label: {
+                    Button { Task { await loadDownloads() } } label: {
                         Label("Refresh", systemImage: "arrow.clockwise")
                     }
                     if !downloadManager.queue.isEmpty {
-                        Button {
-                            downloadManager.clearFinishedJobs()
-                        } label: {
+                        Button { downloadManager.clearFinishedJobs() } label: {
                             Label("Clear Finished Queue", systemImage: "checklist")
                         }
                     }
                     if totalChapters > 0 {
-                        Button(role: .destructive) {
-                            isShowingClearConfirmation = true
-                        } label: {
+                        Button(role: .destructive) { isShowingClearConfirmation = true } label: {
                             Label("Delete All Downloads", systemImage: "trash")
                         }
                     }
@@ -100,6 +94,9 @@ public struct DownloadsView: View {
             }
         }
         .task { await loadDownloads() }
+        .onChange(of: completedJobsCount) { _, _ in
+            Task { await loadDownloads() }
+        }
         .onChange(of: downloadManager.isProcessing) { _, processing in
             if !processing {
                 Task { await loadDownloads() }
@@ -135,111 +132,31 @@ public struct DownloadsView: View {
 
             VStack(spacing: 6) {
                 ForEach(activeJobs) { job in
-                    queueRow(job)
+                    DownloadQueueRow(
+                        job: job,
+                        onRetry: { downloadManager.retry(jobId: job.id) },
+                        onCancel: { downloadManager.cancel(jobId: job.id) }
+                    )
                 }
             }
         }
     }
 
-    private func queueRow(_ job: DownloadJob) -> some View {
-        let statusText: String
-        let statusTint: Color
-        var progress: Float? = nil
-
-        switch job.status {
-        case .queued:
-            statusText = "Queued"
-            statusTint = YomiTheme.warning
-        case .downloading(let value, let current, let total):
-            progress = value
-            statusText = total > 0 ? "\(current)/\(total) pages" : "Starting"
-            statusTint = YomiTheme.accentStrong
-        case .completed:
-            statusText = "Completed"
-            statusTint = YomiTheme.success
-        case .failed:
-            statusText = "Failed"
-            statusTint = YomiTheme.danger
-        case .paused:
-            statusText = "Paused"
-            statusTint = YomiTheme.textSecondary
-        }
-
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 10) {
-                YomiCoverImage(urlString: job.manga.effectiveThumbnailUrl, title: job.manga.title, cornerRadius: 6)
-                    .frame(width: 36, height: 50)
-                    .clipped()
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(job.manga.title)
-                        .font(YomiFont.cardTitle)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                        .lineLimit(1)
-                    Text(job.chapter.displayTitle)
-                        .font(YomiFont.caption)
-                        .foregroundStyle(YomiTheme.textSecondary)
-                        .lineLimit(1)
-                    Text(statusText)
-                        .font(YomiFont.micro)
-                        .foregroundStyle(statusTint)
-                }
-
-                Spacer(minLength: 2)
-
-                if case .failed = job.status {
-                    Button {
-                        downloadManager.retry(jobId: job.id)
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(YomiTheme.accentStrong)
-                            .frame(width: 28, height: 28)
-                            .background(YomiTheme.accentSoft)
-                            .clipShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                Button {
-                    downloadManager.cancel(jobId: job.id)
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(YomiTheme.textTertiary)
-                        .frame(width: 28, height: 28)
-                        .background(YomiTheme.elevatedSurface)
-                        .clipShape(Circle())
-                }
-                .buttonStyle(.plain)
-            }
-
-            if let progress {
-                YomiProgressBar(value: Double(progress), tint: YomiTheme.accentStrong, height: 2)
-            }
-        }
-        .padding(10)
-        .background(YomiTheme.surface)
-        .overlay(
-            RoundedRectangle(cornerRadius: YomiTheme.cornerRadiusSmall, style: .continuous)
-                .stroke(YomiTheme.border, lineWidth: 0.5)
-        )
-        .clipShape(RoundedRectangle(cornerRadius: YomiTheme.cornerRadiusSmall, style: .continuous))
-    }
-
-    // MARK: - Offline library
+    // MARK: - Offline Library
 
     private var offlineSection: some View {
         VStack(alignment: .leading, spacing: 10) {
-            YomiSectionHeader("Downloaded Titles", subtitle: "\(groups.count) title(s) · \(formattedBytes(totalBytes))")
+            YomiSectionHeader(
+                "Downloaded Titles",
+                subtitle: "\(groups.count) title(s) · \(YomiFormatters.byteCount(totalBytes))"
+            )
 
             if isLoading && groups.isEmpty {
                 VStack(spacing: 8) {
                     ForEach(0..<3, id: \.self) { _ in
-                        Rectangle()
+                        RoundedRectangle(cornerRadius: YomiTheme.cornerRadiusSmall, style: .continuous)
                             .fill(YomiTheme.surface)
                             .frame(height: 72)
-                            .clipShape(RoundedRectangle(cornerRadius: YomiTheme.cornerRadiusSmall))
                     }
                 }
             } else if groups.isEmpty {
@@ -266,35 +183,53 @@ public struct DownloadsView: View {
                 NavigationLink {
                     MangaDetailView(manga: group.manga)
                 } label: {
-                    YomiCoverImage(
-                        urlString: group.manga.effectiveThumbnailUrl,
-                        title: group.manga.title,
-                        cornerRadius: 6
-                    )
-                    .frame(width: 44, height: 62)
-                    .clipped()
+                    HStack(spacing: 12) {
+                        YomiCoverImage(
+                            urlString: group.manga.effectiveThumbnailUrl,
+                            title: group.manga.title,
+                            cornerRadius: 6,
+                            sourceId: group.manga.sourceId
+                        )
+                        .frame(width: 44, height: 62)
+                        .clipped()
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(group.manga.title)
+                                .font(YomiFont.cardTitle)
+                                .foregroundStyle(YomiTheme.textPrimary)
+                                .lineLimit(1)
+
+                            Text("\(group.chapters.count) chapter(s) · \(YomiFormatters.byteCount(group.byteCount))")
+                                .font(YomiFont.caption)
+                                .foregroundStyle(YomiTheme.textSecondary)
+
+                            if let resume = group.resumeChapter {
+                                Text("Resume: \(resume.displayTitle)")
+                                    .font(YomiFont.micro)
+                                    .foregroundStyle(YomiTheme.accentStrong)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer(minLength: 2)
+                    }
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(group.manga.title)
-                        .font(YomiFont.cardTitle)
-                        .foregroundStyle(YomiTheme.textPrimary)
-                        .lineLimit(1)
-
-                    Text("\(group.chapters.count) chapter(s) · \(formattedBytes(group.byteCount))")
-                        .font(YomiFont.caption)
-                        .foregroundStyle(YomiTheme.textSecondary)
-
-                    if let resume = group.resumeChapter {
-                        Text("Resume: \(resume.displayTitle)")
-                            .font(YomiFont.micro)
-                            .foregroundStyle(YomiTheme.accentStrong)
-                            .lineLimit(1)
+                if let resume = group.resumeChapter {
+                    Button {
+                        readerRequest = ReaderRequest(manga: group.manga, chapter: resume)
+                    } label: {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 28, height: 28)
+                            .background(YomiTheme.accent)
+                            .clipShape(Circle())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Resume offline chapter")
                 }
-
-                Spacer(minLength: 2)
 
                 Button {
                     withAnimation(.easeOut(duration: 0.16)) {
@@ -313,6 +248,7 @@ public struct DownloadsView: View {
                         .clipShape(Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isExpanded ? "Collapse chapters" : "Expand chapters")
             }
             .padding(10)
 
@@ -335,12 +271,13 @@ public struct DownloadsView: View {
                                             .font(YomiFont.body)
                                             .foregroundStyle(item.chapter.read ? YomiTheme.textSecondary : YomiTheme.textPrimary)
                                             .lineLimit(1)
-                                        Text(formattedBytes(item.byteCount))
+                                        Text(YomiFormatters.byteCount(item.byteCount))
                                             .font(YomiFont.micro)
                                             .foregroundStyle(YomiTheme.textTertiary)
                                     }
                                     Spacer()
                                 }
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
 
@@ -352,6 +289,7 @@ public struct DownloadsView: View {
                                     .foregroundStyle(YomiTheme.danger)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Delete chapter archive")
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -374,7 +312,7 @@ public struct DownloadsView: View {
                 .font(.system(size: 13, weight: .regular))
                 .foregroundStyle(YomiTheme.textTertiary)
 
-            Text("\(formattedBytes(totalBytes)) used across \(totalChapters) chapter(s)")
+            Text("\(YomiFormatters.byteCount(totalBytes)) used across \(totalChapters) chapter(s)")
                 .font(YomiFont.caption)
                 .foregroundStyle(YomiTheme.textSecondary)
 
@@ -419,7 +357,7 @@ public struct DownloadsView: View {
                 DownloadedGroup(
                     manga: manga,
                     chapters: items,
-                    byteCount: mangaFiles.reduce(0) { $0 + $1.byteCount }
+                    byteCount: items.reduce(0) { $0 + $1.byteCount }
                 )
             )
         }
@@ -453,9 +391,5 @@ public struct DownloadsView: View {
         } catch {
             errorMessage = error.localizedDescription
         }
-    }
-
-    private func formattedBytes(_ bytes: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }

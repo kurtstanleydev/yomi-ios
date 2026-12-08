@@ -91,25 +91,40 @@ public struct AppRootView: View {
         TabView(selection: $router.selectedTab) {
             LibraryView()
                 .tag(AppTab.library)
+                #if os(iOS)
+                .toolbar(.hidden, for: .tabBar)
+                #endif
 
             UpdatesView()
                 .tag(AppTab.updates)
+                #if os(iOS)
+                .toolbar(.hidden, for: .tabBar)
+                #endif
 
             HistoryView()
                 .tag(AppTab.history)
+                #if os(iOS)
+                .toolbar(.hidden, for: .tabBar)
+                #endif
 
             BrowseView()
                 .tag(AppTab.sources)
+                #if os(iOS)
+                .toolbar(.hidden, for: .tabBar)
+                #endif
 
             SettingsView()
                 .tag(AppTab.settings)
+                #if os(iOS)
+                .toolbar(.hidden, for: .tabBar)
+                #endif
         }
         #if os(iOS)
         .toolbar(.hidden, for: .tabBar)
         #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             YomiTabBar(selection: $router.selectedTab)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
                 .padding(.bottom, 6)
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
@@ -160,6 +175,7 @@ public struct AppRootView: View {
 
 public struct YomiTabBar: View {
     @Binding public var selection: AppTab
+    @Namespace private var tabNamespace
 
     public init(selection: Binding<AppTab>) {
         self._selection = selection
@@ -173,14 +189,14 @@ public struct YomiTabBar: View {
                     #if canImport(UIKit)
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     #endif
-                    withAnimation(.spring(response: 0.26, dampingFraction: 0.78)) {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                         selection = tab
                     }
                 } label: {
                     VStack(spacing: 3) {
                         Image(systemName: isSelected ? tab.selectedIconName : tab.iconName)
                             .font(.system(size: 18, weight: isSelected ? .semibold : .regular))
-                            .foregroundStyle(isSelected ? YomiTheme.textPrimary : YomiTheme.textTertiary)
+                            .foregroundStyle(isSelected ? YomiTheme.accentStrong : YomiTheme.textTertiary)
                             .frame(height: 22)
 
                         Text(tab.shortTitle)
@@ -189,14 +205,17 @@ public struct YomiTabBar: View {
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 7)
-                    .background(
-                        ZStack {
-                            if isSelected {
-                                Capsule()
-                                    .fill(Color.white.opacity(0.08))
-                            }
+                    .background {
+                        if isSelected {
+                            Capsule()
+                                .fill(Color.white.opacity(0.09))
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
+                                )
+                                .matchedGeometryEffect(id: "activeTab", in: tabNamespace)
                         }
-                    )
+                    }
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -211,7 +230,7 @@ public struct YomiTabBar: View {
                 Capsule()
                     .fill(.ultraThinMaterial)
                 Capsule()
-                    .fill(Color(red: 0.08, green: 0.08, blue: 0.10).opacity(0.85))
+                    .fill(Color(red: 0.06, green: 0.06, blue: 0.08).opacity(0.78))
             }
         )
         .overlay(
@@ -253,11 +272,21 @@ struct BiometricLockShieldView: View {
                         _ = await biometricManager.requestUnlock()
                     }
                 } label: {
-                    Label("Unlock with \(biometricManager.availableBiometricType().title)", systemImage: "faceid")
+                    let type = biometricManager.availableBiometricType()
+                    Label("Unlock with \(type.title)", systemImage: biometricIconName(for: type))
                 }
                 .buttonStyle(YomiPrimaryButtonStyle())
                 .padding(.top, 10)
             }
+        }
+    }
+
+    private func biometricIconName(for type: BiometricType) -> String {
+        switch type {
+        case .faceID: return "faceid"
+        case .touchID: return "touchid"
+        case .opticID: return "opticid"
+        case .none: return "lock.open.fill"
         }
     }
 }

@@ -15,6 +15,7 @@ public final class ReaderCollectionViewCell: UICollectionViewCell {
     private let retryButton = UIButton(type: .system)
 
     public var onRetry: (() -> Void)?
+    public private(set) var boundPageIndex: Int?
     private var isWebtoonMode: Bool = false
 
     public override init(frame: CGRect) {
@@ -55,15 +56,24 @@ public final class ReaderCollectionViewCell: UICollectionViewCell {
         contentView.addSubview(pageLabel)
 
         // Retry button
-        retryButton.setTitle("Tap to Retry", for: .normal)
-        retryButton.setTitleColor(.white, for: .normal)
-        retryButton.titleLabel?.font = .systemFont(ofSize: 13, weight: .semibold)
+        var retryConfig = UIButton.Configuration.plain()
+        retryConfig.title = "Tap to Retry"
+        retryConfig.image = UIImage(systemName: "arrow.clockwise")
+        retryConfig.imagePadding = 6
+        retryConfig.baseForegroundColor = .white
+        retryConfig.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var outgoing = incoming
+            outgoing.font = .systemFont(ofSize: 13, weight: .semibold)
+            return outgoing
+        }
+        retryButton.configuration = retryConfig
         retryButton.backgroundColor = UIColor.white.withAlphaComponent(0.14)
-        retryButton.layer.cornerRadius = 16
+        retryButton.layer.cornerRadius = 18
         retryButton.layer.borderWidth = 1
         retryButton.layer.borderColor = UIColor.white.withAlphaComponent(0.20).cgColor
         retryButton.clipsToBounds = true
         retryButton.isHidden = true
+        retryButton.accessibilityLabel = "Retry loading page"
         retryButton.addTarget(self, action: #selector(didTapRetry), for: .touchUpInside)
         contentView.addSubview(retryButton)
     }
@@ -72,13 +82,25 @@ public final class ReaderCollectionViewCell: UICollectionViewCell {
         super.layoutSubviews()
         zoomScrollView.frame = contentView.bounds
         webtoonImageView.frame = contentView.bounds
-        spinner.center = contentView.center
-        retryButton.frame = CGRect(x: (contentView.bounds.width - 140) / 2, y: (contentView.bounds.height - 40) / 2, width: 140, height: 40)
-        pageLabel.frame = CGRect(x: contentView.bounds.width - 60, y: contentView.bounds.height - 35, width: 50, height: 24)
+        spinner.center = CGPoint(x: contentView.bounds.midX, y: contentView.bounds.midY)
+        retryButton.frame = CGRect(
+            x: (contentView.bounds.width - 156) / 2,
+            y: (contentView.bounds.height - 42) / 2,
+            width: 156,
+            height: 42
+        )
+        pageLabel.frame = CGRect(
+            x: contentView.bounds.width - 60,
+            y: contentView.bounds.height - 35,
+            width: 50,
+            height: 24
+        )
     }
 
     public override func prepareForReuse() {
         super.prepareForReuse()
+        boundPageIndex = nil
+        pageLabel.text = nil
         zoomScrollView.configure(with: nil)
         webtoonImageView.image = nil
         spinner.stopAnimating()
@@ -86,6 +108,7 @@ public final class ReaderCollectionViewCell: UICollectionViewCell {
         onRetry = nil
     }
 
+    /// Configures the cell with an already-decoded (and optionally pre-autocropped) page image.
     public func configure(
         page: ReaderPage,
         image: UIImage?,
@@ -94,6 +117,7 @@ public final class ReaderCollectionViewCell: UICollectionViewCell {
         autocrop: Bool
     ) {
         self.isWebtoonMode = isWebtoon
+        self.boundPageIndex = page.index
         pageLabel.text = "\(page.index + 1)"
 
         if isLoading {
@@ -101,11 +125,9 @@ public final class ReaderCollectionViewCell: UICollectionViewCell {
             retryButton.isHidden = true
             zoomScrollView.configure(with: nil)
             webtoonImageView.image = nil
-        } else if let rawImage = image {
+        } else if let finalImage = image {
             spinner.stopAnimating()
             retryButton.isHidden = true
-
-            let finalImage = autocrop ? AutocropProcessor.cropBorders(from: rawImage) : rawImage
 
             if isWebtoon {
                 zoomScrollView.isHidden = true
