@@ -154,7 +154,7 @@ public enum NetworkBridge {
             // Replay through WebKit for hosts already verified in the solver session.
             let responseURL = (result["url"] as? String).flatMap(URL.init(string:)) ?? url
             if result["isCloudflare"] as? Bool == true,
-               CloudflareSolver.shared.shouldUseWebViewFetch(for: url) || CloudflareSolver.shared.shouldUseWebViewFetch(for: responseURL),
+               CloudflareSolver.shouldUseWebViewFetch(for: url) || CloudflareSolver.shouldUseWebViewFetch(for: responseURL),
                let webKitResult = WebViewFetchService.fetchSync(request) {
                 let webKitChallenge = webKitResult["isCloudflare"] as? Bool == true
                 if !webKitChallenge, (webKitResult["status"] as? Int ?? 0) > 0 {

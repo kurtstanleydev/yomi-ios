@@ -349,7 +349,7 @@ public final class JSExtension: SourceProtocol, @unchecked Sendable {
                 let isHTMLPayload = contentType.contains("text/html")
 
                 if httpResponse.statusCode >= 400 || data.isEmpty || isHTMLPayload {
-                    if CloudflareSolver.shared.shouldUseWebViewFetch(for: url),
+                    if CloudflareSolver.shouldUseWebViewFetch(for: url),
                        let webKitData = await WebViewFetchService.shared.fetchData(request),
                        !webKitData.isEmpty {
                         return webKitData
@@ -369,7 +369,7 @@ public final class JSExtension: SourceProtocol, @unchecked Sendable {
             }
             return data
         } catch {
-            if CloudflareSolver.shared.shouldUseWebViewFetch(for: url),
+            if CloudflareSolver.shouldUseWebViewFetch(for: url),
                let webKitData = await WebViewFetchService.shared.fetchData(request),
                !webKitData.isEmpty {
                 return webKitData

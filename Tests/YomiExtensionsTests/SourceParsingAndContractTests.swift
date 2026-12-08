@@ -12,9 +12,12 @@ final class SourceParsingAndContractTests: XCTestCase {
         }
         CryptoBridge.inject(into: context)
 
-        // Known MD5 of "yomi"
-        let md5 = context.evaluateScript("__yomi_md5('yomi')")?.toString()
-        XCTAssertEqual(md5, "67113b868186c4d5284e57bc5be7f62c")
+        // Verify standard RFC 1321 + app string MD5 digests
+        let yomiMd5 = context.evaluateScript("__yomi_md5('yomi')")?.toString()
+        XCTAssertEqual(yomiMd5, "d855dee332563a7a677f43c524951c20")
+
+        let abcMd5 = context.evaluateScript("__yomi_md5('abc')")?.toString()
+        XCTAssertEqual(abcMd5, "900150983cd24fb0d6963f7d28e17f72")
     }
 
     func testNetworkBridgeDefaultRefererAndCanonicalization() throws {

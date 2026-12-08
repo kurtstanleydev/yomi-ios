@@ -37,12 +37,6 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
         let continuation: CheckedContinuation<Bool, Never>
     }
 
-    /// Hosts whose `cf_clearance` cookie was issued by this WebKit session. Requests for these
-    /// hosts may be replayed through `WebViewFetchService` when URLSession is still blocked by
-    /// Cloudflare's TLS/fingerprint checks.
-    private let verifiedHostsLock = NSLock()
-    private var verifiedHosts: Set<String> = []
-
     private override init() {
         super.init()
     }
@@ -87,7 +81,11 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
         let store = WKWebsiteDataStore.default().httpCookieStore
         let cookies = await store.allCookies()
         for cookie in cookies where Self.isClearanceCookie(cookie, forHost: host) {
-            await store.delete(cookie)
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                store.delete(cookie) {
+                    continuation.resume()
+                }
+            }
         }
     }
 
@@ -130,32 +128,26 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
 
     /// Marks a host as having received a valid clearance cookie. Safe to call from any thread.
     public nonisolated func markHostVerified(_ host: String) {
-        let normalized = CloudflareHostPolicy.normalizedHost(host)
-        guard !normalized.isEmpty else { return }
-        verifiedHostsLock.lock()
-        verifiedHosts.insert(normalized)
-        verifiedHostsLock.unlock()
+        VerifiedHostStore.shared.markVerified(host)
+    }
+
+    /// True when requests for this URL should be attempted through the WebKit transport.
+    public nonisolated static func shouldUseWebViewFetch(for url: URL) -> Bool {
+        VerifiedHostStore.shared.shouldUseWebViewFetch(for: url)
     }
 
     /// True when requests for this URL should be attempted through the WebKit transport.
     public nonisolated func shouldUseWebViewFetch(for url: URL) -> Bool {
-        guard let host = url.host else { return false }
-        return isHostVerified(host)
+        VerifiedHostStore.shared.shouldUseWebViewFetch(for: url)
     }
 
     public nonisolated func isHostVerified(_ host: String) -> Bool {
-        let normalized = CloudflareHostPolicy.normalizedHost(host)
-        guard !normalized.isEmpty else { return false }
-        verifiedHostsLock.lock()
-        defer { verifiedHostsLock.unlock() }
-        return verifiedHosts.contains { CloudflareHostPolicy.matches(host: normalized, domain: $0) }
+        VerifiedHostStore.shared.isVerified(host)
     }
 
     /// Used by tests and when the user explicitly clears web data.
     public nonisolated func clearVerifiedHosts() {
-        verifiedHostsLock.lock()
-        verifiedHosts.removeAll()
-        verifiedHostsLock.unlock()
+        VerifiedHostStore.shared.clear()
     }
 
     /// Clears both verified-host state and stale clearance cookies so the next protected request
@@ -324,5 +316,42 @@ public final class CloudflareSolver: NSObject, WKNavigationDelegate, @unchecked 
         for challenge in pending {
             challenge.continuation.resume(returning: false)
         }
+    }
+}
+
+/// Thread-safe, actor-independent registry of hosts verified in the WebKit session.
+/// Stored outside `@MainActor CloudflareSolver` so background network bridges and
+/// `JSExtension` image fetches can query verified hosts with zero actor-isolation hops.
+private final class VerifiedHostStore: @unchecked Sendable {
+    static let shared = VerifiedHostStore()
+
+    private let lock = NSLock()
+    private var hosts: Set<String> = []
+
+    func markVerified(_ host: String) {
+        let normalized = CloudflareHostPolicy.normalizedHost(host)
+        guard !normalized.isEmpty else { return }
+        lock.lock()
+        hosts.insert(normalized)
+        lock.unlock()
+    }
+
+    func shouldUseWebViewFetch(for url: URL) -> Bool {
+        guard let host = url.host else { return false }
+        return isVerified(host)
+    }
+
+    func isVerified(_ host: String) -> Bool {
+        let normalized = CloudflareHostPolicy.normalizedHost(host)
+        guard !normalized.isEmpty else { return false }
+        lock.lock()
+        defer { lock.unlock() }
+        return hosts.contains { CloudflareHostPolicy.matches(host: normalized, domain: $0) }
+    }
+
+    func clear() {
+        lock.lock()
+        hosts.removeAll()
+        lock.unlock()
     }
 }

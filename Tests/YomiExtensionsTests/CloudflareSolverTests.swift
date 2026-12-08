@@ -79,17 +79,18 @@ final class CloudflareSolverTests: XCTestCase {
         XCTAssertEqual(origin.absoluteString, "https://www.mangakakalove.com/")
     }
 
+    @MainActor
     func testVerifiedHostLookupIsNonisolatedAndThreadSafe() throws {
         let solver = CloudflareSolver.shared
         solver.clearVerifiedHosts()
         let url = try XCTUnwrap(URL(string: "https://manhwaclan.com/manga/test"))
-        XCTAssertFalse(solver.shouldUseWebViewFetch(for: url))
+        XCTAssertFalse(CloudflareSolver.shouldUseWebViewFetch(for: url))
 
         solver.markHostVerified("manhwaclan.com")
-        XCTAssertTrue(solver.shouldUseWebViewFetch(for: url))
+        XCTAssertTrue(CloudflareSolver.shouldUseWebViewFetch(for: url))
         XCTAssertTrue(solver.isHostVerified("www.manhwaclan.com"))
 
         solver.clearVerifiedHosts()
-        XCTAssertFalse(solver.shouldUseWebViewFetch(for: url))
+        XCTAssertFalse(CloudflareSolver.shouldUseWebViewFetch(for: url))
     }
 }
