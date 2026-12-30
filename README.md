@@ -1,19 +1,19 @@
 <div align="center">
 
-<img src="design/logo/renders/concept-a-v2.png" alt="Yomi (読み) Mark" width="140" />
+<img src="design/logo/renders/concept-a-v2.png" alt="Yomi (読み)" width="132" />
 
 <h1>Yomi &middot; 読み</h1>
 
-<p><strong>Native iOS 17+ &amp; iPadOS manga reader engineered for zero-OOM 120Hz scrolling, sandboxed JavaScriptCore extensions, and full Tachiyomi backup compatibility.</strong></p>
+<p><em>"Built so a 4K vertical webtoon scrolls at 120Hz without ever waking iOS's jetsam memory killer."</em></p>
 
 <p>
-  <a href="#zero-oom-reader-engine">Reader Engine</a>
+  <a href="#zero-oom-reading-pipeline">Reader Engine</a>
   &nbsp;&middot;&nbsp;
-  <a href="#sandboxed-extension-runtime">Extensions</a>
+  <a href="#two-modes-one-binary">Dual Architecture</a>
   &nbsp;&middot;&nbsp;
   <a href="#sync-downloads--privacy">Sync &amp; Privacy</a>
   &nbsp;&middot;&nbsp;
-  <a href="#module-map">Modules</a>
+  <a href="#module-colophon">Modules</a>
   &nbsp;&middot;&nbsp;
   <a href="#build--sideload">Build</a>
 </p>
@@ -22,76 +22,72 @@
 
 ---
 
-**Yomi** (`com.yomiapp.reader`) is a native Swift 5.10 / Swift 6 manga and comic reader designed around Apple's OLED True Black aesthetic (`#000000`), strict memory invariants, and clean architectural separation: out of the box it works as a fast offline `.cbz`/`.cbr`/`.zip` reader, while optionally running community JavaScript scrapers inside an isolated `JavaScriptCore` VM.
+**Yomi** (`com.yomiapp.reader`) is a native **Swift 5.10 / Swift 6** manga and comic reader for **iOS 17+** and **iPadOS 17+**. Styled around OLED True Black (`#000000`) and quiet Apple HIG restraint, it pairs a hybrid UIKit `CATiledLayer` viewport with a sandboxed `JavaScriptCore` extension engine, GRDB SQLite WAL + FTS5 search, and full Tachiyomi/Mihon `.tachibk` backup portability.
 
-## Zero-OOM Reader Engine
+## Zero-OOM Reading Pipeline
 
-Long-strip 4K webtoons routinely crash naive `UIImage` readers on iOS. `YomiReader` avoids memory spikes at every stage:
+Naive iOS readers decode entire 4K webtoon strips into raw `UIImage` bitmaps and crash mid-chapter. `YomiReader` keeps memory flat:
 
-- **Hybrid UIKit + `CATiledLayer` Viewport (`ReaderViewController`, `TiledImageView`)** — Smooth 120Hz ProMotion scrolling for continuous webtoons, RTL Japanese manga, LTR, continuous horizontal, and dual-page spreads.
-- **Pre-Decode Sub-Sampling (`ImageDownsampler`)** — Downsamples image bytes through `CGImageSourceCreateThumbnailAtIndex` before allocating full pixel buffers, backed by a hard-capped **150 MB / 60-object `NSCache`** that flushes dequeued cells.
-- **Reading Polish** — Automatic whitespace/letterbox border autocropping (`AutocropProcessor`), 5 customizable tap-zone layouts, hardware volume-key paging, brightness/contrast controls, and OLED color inversion.
+```mermaid
+flowchart LR
+  Bytes["Chapter Page Bytes<br/>(Local CBZ or Stream)"] --> Down["ImageDownsampler<br/>CGImageSourceCreateThumbnailAtIndex"]
+  Down --> Crop["AutocropProcessor<br/>Strip Margins & Letterboxes"]
+  Crop --> Cache["NSCache Ceiling<br/>Hard Cap: 150 MB / 60 Objects"]
+  Cache --> Tile["Hybrid UICollectionView<br/>+ CATiledLayer (120Hz ProMotion)"]
+```
 
-## Sandboxed Extension Runtime
+- **Five Reading Modes:** Continuous vertical Webtoon, Right-to-Left manga, Left-to-Right, continuous horizontal, and dual-page iPad spreads.
+- **Tactile Controls:** 5 customizable tap-zone layouts, hardware volume-button paging, independent brightness/contrast tuning, and OLED color inversion.
 
-`YomiExtensions` runs third-party scrapers natively without bundling Node.js:
+## Two Modes, One Binary
 
-| Component | Details |
+| Mode | How It Works |
 | :--- | :--- |
-| **VM & Native Bridges** | Isolated `JavaScriptCore` execution (`JSExtension`) wired to native `SwiftSoup` DOM parsing (`HTMLBridge`), `URLSession` networking (`NetworkBridge`), and hashing helpers (`CryptoBridge`) |
-| **Built-In Connectors & Multi-Engine Scrapers** | Native MangaDex v5 & MangaPill support plus multi-engine scraper templates (`MadaraScraper`, `MangaKakalotScraper`, `MangaKatanaScraper`, `UniversalScraper`) and user-added `index.json` repositories (`RepoManager`) |
-| **Cloudflare Handling** | Automated headless `WKWebView` cookie solver (`CloudflareSolver`, `CloudflareHostPolicy`) with an interactive in-app fallback sheet (`CloudflareSolverSheet`) when manual verification is required |
+| **Clean Offline Comic Library** *(Core Binary)* | Zero hardcoded third-party piracy URLs. Drop `.cbz`, `.cbr`, or `.zip` archives via iOS Files or AirDrop with full `ComicInfo.xml` parsing, local categories, and reading history. |
+| **Sandboxed JS Extensions** *(Optional User Repos)* | User-added `index.json` repositories execute inside an isolated `JavaScriptCore` VM wired to native `SwiftSoup` DOM parsing (`HTMLBridge`), `URLSession` (`NetworkBridge`), and `CryptoBridge` — plus built-in MangaDex v5, MangaPill, multi-engine scrapers (`Madara`, `MangaKakalot`, `MangaKatana`, `Universal`), and an automated headless `WKWebView` Cloudflare solver with interactive fallback sheet. |
 
-See [`EXTENSIONS_SPEC.md`](EXTENSIONS_SPEC.md) for the complete JavaScript extension contract.
+Extension authoring contract: [`EXTENSIONS_SPEC.md`](EXTENSIONS_SPEC.md).
 
 ## Sync, Downloads & Privacy
 
-- **Tachiyomi / Mihon `.tachibk` Parity (`YomiSync`)** — Import and export standard Protobuf `.tachibk` backups (powered by `apple/swift-protobuf`) to move your entire library, categories, and reading history from Android to iOS.
-- **iCloud, Trackers & Migration** — Real-time cross-device progress via iCloud (`CloudSyncCoordinator`), AniList OAuth2 tracking (`AniListClient`), and batch cross-source migration (`SourceMigrationTool`).
-- **Background CBZ Daemon & Dynamic Island (`YomiDownload`)** — Out-of-process `URLSession` downloads archived to portable `.cbz` files (`ZIPFoundation`) with `ComicInfo.xml`, live Lock Screen / Dynamic Island progress (`ActivityKit`), and local Files/AirDrop comic import.
-- **Biometrics & Incognito (`YomiCore/Security`)** — Face ID / Touch ID app & category locks, Incognito reading mode (no history/tracker writes), and automatic App Switcher blur protection.
+- **Tachiyomi / Mihon `.tachibk` Import & Export (`YomiSync`)** — Full Protobuf backup compatibility (`apple/swift-protobuf`) to migrate your entire Android library, categories, and read state to iOS in one step.
+- **iCloud, AniList & Source Migration** — Cross-device iPhone/iPad sync (`CloudSyncCoordinator`), AniList OAuth2 chapter tracking (`AniListClient`), and batch domain migration (`SourceMigrationTool`).
+- **Background CBZ Daemon & Dynamic Island (`YomiDownload`)** — Out-of-process `URLSession` chapter downloads packed into portable `.cbz` archives (`ZIPFoundation`), displayed live on Lock Screen & Dynamic Island via `ActivityKit`.
+- **Biometrics & Stealth (`YomiCore/Security`)** — Face ID / Touch ID app and per-category locks, Incognito mode (zero history or tracker writes), and automatic App Switcher blur privacy shield.
 
-## Module Map
+## Module Colophon
 
-8 Swift Package Manager targets + 4 test targets, with strict `Sendable` / `@MainActor` concurrency and GRDB SQLite WAL + FTS5 persistence:
+8 Swift Package Manager modules + 4 test suites, enforcing strict `Sendable` / `@MainActor` concurrency and additive `GRDB.swift` SQLite WAL migrations:
 
 ```text
 Sources/
-├── YomiCore/         # Domain models (Manga, Chapter, YomiCategory, Track), Biometrics, Privacy
-├── YomiDatabase/     # GRDB.swift SQLite WAL, additive SchemaMigrations, FTS5 search, repositories
-├── YomiExtensions/   # JavaScriptCore VM, SwiftSoup HTMLBridge, CloudflareSolver, Multi-Engine scrapers
-├── YomiReader/       # Hybrid UICollectionView + CATiledLayer, ImageDownsampler, Autocrop, TapZones
-├── YomiDownload/     # Background URLSession daemon, CBZArchiver, LocalComicImporter, Live Activities
-├── YomiSync/         # .tachibk Protobuf backup manager, iCloud sync, AniList tracker, SourceMigration
-├── YomiUI/           # SwiftUI views (Library, Browse, ExtensionStore, Downloads, History, Settings)
-└── YomiApp/          # @main entry point, AppDelegate, BGTaskScheduler library updates
+├── YomiCore/         # Manga, Chapter, YomiCategory, Track, Biometrics & Privacy
+├── YomiDatabase/     # GRDB SQLite WAL, additive SchemaMigrations, FTS5 instant search
+├── YomiExtensions/   # JavaScriptCore VM, SwiftSoup HTMLBridge, CloudflareSolver, Scrapers
+├── YomiReader/       # Hybrid UICollectionView + CATiledLayer, ImageDownsampler, Autocrop
+├── YomiDownload/     # Background URLSession daemon, CBZArchiver, Live Activities
+├── YomiSync/         # .tachibk Protobuf backups, iCloud sync, AniList, SourceMigration
+├── YomiUI/           # SwiftUI Library, Browse, ExtensionStore, Downloads, Settings
+└── YomiApp/          # @main entry point, AppDelegate, BGTaskScheduler updates
 ```
 
 ## Build & Sideload
 
-### Requirements
-- macOS with **Xcode 16+** (`iOS 17.0+` / `iPadOS 17.0+`)
-- [XcodeGen](https://github.com/yonaskolb/XcodeGen)
-
-### Build from Source
+Requires macOS, **Xcode 16+** (`iOS 17.0+`), and [XcodeGen](https://github.com/yonaskolb/XcodeGen).
 
 ```bash
 git clone https://github.com/kurtstanleydev/yomi-ios.git
 cd yomi-ios
 
-# Run SPM test suites (Core, Database, Extensions, Downloads)
-swift test
-
-# Generate Xcode project from project.yml
-xcodegen generate
+swift test           # Run Core, Database, Extensions & Download test suites
+xcodegen generate    # Generate Yomi.xcodeproj from project.yml
 open Yomi.xcodeproj
 ```
 
-### Sideloading
-Unsigned `.ipa` artifacts built by [`.github/workflows/build-and-test.yml`](.github/workflows/build-and-test.yml) install cleanly via **AltStore**, **SideStore**, **Sideloadly**, or **TrollStore**.
+Unsigned `.ipa` builds from [`.github/workflows/build-and-test.yml`](.github/workflows/build-and-test.yml) install cleanly via **AltStore**, **SideStore**, **Sideloadly**, or **TrollStore**.
 
 ---
 
 <div align="center">
-  <sub>MIT License &middot; Brand assets &amp; typography documented in <a href="BRAND_GUIDELINES.md">BRAND_GUIDELINES.md</a>.</sub>
+  <sub>MIT License &middot; Visual identity &amp; mark specs in <a href="BRAND_GUIDELINES.md">BRAND_GUIDELINES.md</a>.</sub>
 </div>
