@@ -1,8 +1,6 @@
 <div align="center">
 
-<img src="design/logo/renders/concept-a-v2.png" alt="Yomi (読み)" width="132" />
-
-<h1>Yomi &middot; 読み</h1>
+<img src=".github/readme-banner.svg" alt="Yomi (読み) — Native iOS Manga Reader" width="100%" />
 
 <p><em>"Built so a 4K vertical webtoon scrolls at 120Hz without ever waking iOS's jetsam memory killer."</em></p>
 
